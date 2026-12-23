@@ -1,0 +1,323 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! FAT12, FAT16 and FAT32 volumes with long names, read from a device of bytes.
+//!
+//! `specs/Boot.antt` says what a boot sector says, `specs/Table.antt` what the chains of clusters are,
+//! `specs/Entries.antt` what a directory's bytes hold, and `specs/Tree.antt` what is on a volume. The contracts say
+//! that each function here gives exactly that, for any bytes.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// Why the boot sector describes no volume, in the order of the checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum BootFault {
+    /// The last two bytes of the sector are not 55 AA.
+    Signature,
+    /// A sector is not 512, 1024, 2048 or 4096 bytes.
+    SectorSize,
+    /// A cluster is not 1, 2, 4, 8, 16, 32, 64 or 128 sectors.
+    ClusterSize,
+    /// No sector is reserved for the boot sector.
+    Reserved,
+    /// There is no table.
+    FatCount,
+    /// FAT32 names a root region, or FAT12 or FAT16 none.
+    RootEntries,
+    /// The number of sectors is given in both fields or in neither, or in the short one on FAT32.
+    TotalSectors,
+    /// FAT32 gives its table no sectors.
+    FatSize,
+    /// FAT32 of a version other than 0.
+    Version,
+    /// The volume has no room for data.
+    Small,
+    /// The copy of the boot sector, or the sector of hints, is not among the reserved sectors.
+    Backup,
+    Info,
+    /// The number of clusters asks for another kind of table than the boot sector says.
+    Kind,
+    /// More clusters than FAT32 can number.
+    Clusters,
+    /// The table in use is not one of the tables.
+    ActiveFat,
+    /// The device is shorter than the volume.
+    Device,
+    /// The sector of hints lacks one of its signatures.
+    InfoSignature,
+}
+
+/// Why something could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// The device failed.
+    Io,
+    /// The boot sector describes no volume.
+    Boot(BootFault),
+    /// The chain breaks after this cluster: at a free or bad cluster, or one outside the volume.
+    Chain(u64),
+    /// A file's chain ends at this cluster before its size is reached.
+    Short(u64),
+    /// A directory's chain from this cluster is longer than the volume, so it goes round.
+    Loop(u64),
+    /// No entry has that name.
+    NotFound,
+    /// A file was asked for, and the name is a directory.
+    IsDir,
+    /// A directory was asked for, and the name is a file.
+    NotDir,
+}
+
+mod boot;
+mod table;
+mod dir;
+mod read;
+mod file;
+pub use dir::Entry;
+pub use file::File;
+
+use std::marker::Model;
+use boot::{le_at, read_geometry};
+
+/// A write or a sync, as a device's history records them.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum Event {
+    Write(u64, Vec<u8>),
+    Sync,
+}
+
+/// Where a volume's bytes are: a disk, a partition, an image file, or memory.
+///
+/// FAT has no journal, so nothing here promises what a crash leaves: the history is there for a contract that may
+/// say it later.
+pub trait Device {
+    /// What a read sees.
+    ghost bytes: { Self → List ℕ };
+    /// Every write and sync so far, in order.
+    ghost log: { Self → List types.Event };
+    /// Whether reads, writes and syncs may fail.
+    ghost faulty: { Self → Bool };
+
+    /// The number of bytes.
+    fn size(&self) -> u64
+        ensures { result ≡ length (bytes self.now) };
+
+    /// Reads the bytes from `off` on into `buf`.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), Error>
+        requires { off + length buf.old ≤ length (bytes self.now) }
+        ensures { length buf.new ≡ length buf.old }
+        ensures { specs.ReadAt (bytes self.now) (faulty self.now) off (length buf.old) result buf.new };
+}
+
+/// A device in memory, which never fails.
+#[derive(Drop)]
+pub struct MemDevice {
+    data: Vec<u8>,
+    log: Vec<Event>,
+}
+
+impl Device for MemDevice {
+    ghost bytes = { λ it. it.data };
+    ghost log = { λ it. it.log };
+    ghost faulty = { λ it. false };
+
+    #[total]
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    #[total]
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let o = off as usize;
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = self.data[o + i];
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+impl MemDevice {
+    /// A device that holds `bytes`, with no history.
+    #[total]
+    pub fn from_bytes(bytes: Vec<u8>) -> MemDevice
+        ensures { (result.data ≡ bytes) × (result.log ≡ []) }
+    {
+        MemDevice { data: bytes, log: Vec::new() }
+    }
+
+    /// What a read sees.
+    #[total]
+    pub fn contents(&self) -> &[u8]
+        ensures { result.now ≡ self.now.data }
+    {
+        &self.data
+    }
+}
+
+/// What the boot sector says: the sizes of sectors and clusters, where the table, the root directory and the data
+/// are, and how many clusters there are.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Geometry {
+    sector: u64,
+    per_cluster: u64,
+    cluster: u64,
+    kind: u64,
+    fat_at: u64,
+    root_at: u64,
+    root_bytes: u64,
+    root_cluster: u64,
+    data_at: u64,
+    clusters: u64,
+    total: u64,
+}
+
+impl Model for Geometry {
+    ghost Value = { specs.Geometry };
+    ghost Geometry = {
+        λ sector per_cluster cluster kind fat_at root_at root_bytes root_cluster data_at clusters total.
+          record { sector = sector; per_cluster = per_cluster; cluster = cluster; kind = kind; fat_at = fat_at;
+                   root_at = root_at; root_bytes = root_bytes; root_cluster = root_cluster; data_at = data_at;
+                   clusters = clusters; total = total }
+    };
+}
+
+/// A FAT volume on a device: the device, and what its boot sector says.
+#[derive(Drop)]
+#[keyed_by(Device)]
+pub struct FileSystem<D: Device> {
+    dev: D,
+    g: Geometry,
+    ghost good: { (specs.volume (D-Device.bytes dev) ≡ Ok g) × specs.Sane g (length (D-Device.bytes dev)) },
+}
+
+/// What clauses see of a volume: its device and what the boot sector says.
+impl<D: Device> Model for FileSystem<D> {
+    ghost Value = { D × specs.Geometry };
+    ghost FileSystem = { λ dev g. (dev, g) };
+}
+
+impl<D: Device + Drop> FileSystem<D> {
+    /// Opens the volume on `dev`: an error if the device fails, or if its boot sector describes no volume.
+    #[total]
+    pub fn new(dev: D) -> Result<FileSystem<D>, Error>
+        ensures ok {
+            (x : _) → result ≡ Ok x → (x.0 ≡ dev) × (specs.volume (D-Device.bytes dev) ≡ Ok x.1)
+              × specs.Sane x.1 (length (D-Device.bytes dev))
+        }
+        ensures err { (e : _) → result ≡ Err e → specs.Got (D-Device.faulty dev) (Err e) (specs.volume (D-Device.bytes dev)) }
+    {
+        match read_geometry(&dev) {
+            Ok(g) => Ok(FileSystem { dev, g }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The root directory.
+    #[total]
+    pub fn root_dir(&self) -> Dir
+        ensures { result ≡ 0 }
+    {
+        Dir { first: 0 }
+    }
+
+    /// The entries of a directory, in the order they stand, with "." and "..".
+    #[total]
+    pub fn iter(&self, dir: &Dir) -> Result<Vec<Entry>, Error>
+        ensures { specs.Got (D-Device.faulty self.now.0) result (specs.entries_at (D-Device.bytes self.now.0) self.now.1 dir.now) }
+    {
+        read::dir_entries(self, dir.first)
+    }
+
+    /// The directory at a path from `dir`. The parts of the path are split at "/", empty parts are passed over, and
+    /// "." and ".." are not steps of a path.
+    #[total]
+    pub fn open_dir(&self, dir: &Dir, path: &[u8]) -> Result<Dir, Error>
+        ensures {
+            specs.Got (D-Device.faulty self.now.0) result (specs.open_dir (D-Device.bytes self.now.0) self.now.1 dir.now path.now)
+        }
+    {
+        match read::open_dir(self, dir.first, path) {
+            Ok(d) => Ok(Dir { first: d }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The file at a path from `dir`, at its start.
+    #[total]
+    pub fn open_file(&self, dir: &Dir, path: &[u8]) -> Result<File, Error>
+        ensures {
+            specs.Got (D-Device.faulty self.now.0) result (specs.open_at (D-Device.bytes self.now.0) self.now.1 dir.now path.now)
+        }
+        ensures fresh { (f : _) → result ≡ Ok f → specs.Tracks (D-Device.bytes self.now.0) self.now.1 f }
+    {
+        read::open_file(self, dir.first, path)
+    }
+
+    /// Reads at the file's position, into room for `n` bytes: the bytes up to the end of the file, of the room, or of
+    /// the cluster, whichever comes first. The position moves past them; an empty answer is the end of the file.
+    #[total]
+    pub fn read(&self, file: &mut File, n: u64) -> Result<Vec<u8>, Error>
+        requires { specs.Tracks (D-Device.bytes self.now.0) self.now.1 file.old }
+        ensures {
+            specs.Got (D-Device.faulty self.now.0) result
+              (specs.read_file (D-Device.bytes self.now.0) self.now.1 file.old.first file.old.size file.old.pos n)
+        }
+        ensures kept { specs.Tracks (D-Device.bytes self.now.0) self.now.1 file.new }
+        ensures moved {
+            (file.new.first ≡ file.old.first) × (file.new.size ≡ file.old.size)
+            × (file.new.pos ≡ file.old.pos + elim result [ Err e ↦ 0 | Ok b ↦ length b ])
+        }
+    {
+        file::read(self, file, n)
+    }
+
+    /// The number of free clusters, counted in the active table.
+    #[total]
+    pub fn stats(&self) -> Result<u64, Error>
+        ensures { specs.Got (D-Device.faulty self.now.0) result (Ok (specs.free (D-Device.bytes self.now.0) self.now.1)) }
+    {
+        table::free_clusters(self)
+    }
+
+    /// The size of a cluster in bytes. For proofs: the numbers of the boot sector are sane, so the theorems of
+    /// `specs/Lemmas` apply to this volume.
+    #[total]
+    pub fn sane(&self) -> u64
+        ensures { result ≡ self.now.1.cluster }
+        ensures sane { specs.Sane self.now.1 (length (D-Device.bytes self.now.0)) }
+    {
+        self.g.cluster
+    }
+
+    /// The size of a cluster in bytes, and the number of clusters.
+    #[total]
+    pub fn geometry(&self) -> (u64, u64)
+        ensures { result ≡ (self.now.1.cluster, self.now.1.clusters) }
+    {
+        (self.g.cluster, self.g.clusters)
+    }
+}
+
+/// A directory, named by its first cluster; the root is 0.
+#[derive(Clone, Drop)]
+pub struct Dir {
+    first: u64,
+}
+
+impl Model for Dir {
+    ghost Value = { ℕ };
+    ghost Dir = { λ first. first };
+}
+
+impl Dir {
+    /// The directory whose first cluster is `first`.
+    #[total]
+    pub(crate) fn at(first: u64) -> Dir
+        ensures { result ≡ first }
+    {
+        Dir { first }
+    }
+}

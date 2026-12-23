@@ -1,0 +1,176 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the bytes of a directory hold: entries of 32 bytes, up to one whose first byte is 0. Deleted entries and the
+-- volume's label are passed over. A run of long-name entries before a short one gives that entry its long name, if
+-- the run is whole, in order, and of the short name's checksum; otherwise the short name is the name.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Boot use at, le
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Entry : Type 0 where
+  -- The name, as characters (Unicode code points).
+  pub name : List ℕ
+  -- The 11 bytes of the short name, and that name as characters, without the case flags.
+  pub short : List ℕ
+  pub short_name : List ℕ
+  pub attrs : ℕ
+  -- The first cluster, 0 for none, and the size in bytes.
+  pub first : ℕ
+  pub size : ℕ
+  -- The index of the short entry, and of the first entry of the run before it.
+  pub at_index : ℕ
+  pub from_index : ℕ
+
+-- ---- Short names
+
+-- How much of a list is left when the elements at its end that `drop?` picks are taken off: reading on from index
+-- `i`, `last` is the index after the last element kept so far.
+unfoldable pub keep_upto : (ℕ → Bool) → List ℕ → ℕ → ℕ → ℕ
+keep_upto drop? [] i last = last
+keep_upto drop? (c ∷ cs) i last = keep_upto drop? cs (suc i) (cond (drop? c) last (suc i))
+
+-- A list without the spaces at its end.
+abbrev pub trim : List ℕ → List ℕ
+trim l = take (keep_upto (λ c. eqb c 32) l 0 0) l
+
+unfoldable pub lower : List ℕ → List ℕ
+lower [] = []
+lower (c ∷ cs) = cond (leb 65 c && leb c 90) (c + 32) c ∷ lower cs
+
+-- A short name's bytes as characters: those from 128 on stand for no known character.
+unfoldable pub oem : List ℕ → List ℕ
+oem [] = []
+oem (c ∷ cs) = cond (ltb c 128) c 65533 ∷ oem cs
+
+-- A first byte 5 stands for 229, which as a first byte would mark a deleted entry.
+abbrev pub first5 : List ℕ → List ℕ
+first5 l = elim l [ [] ↦ [] | c ∷ cs ↦ cond (eqb c 5) 229 c ∷ cs ]
+
+-- "NAME    EXT" as "NAME.EXT", with 5 as a first byte meaning 229, and each part in lower case if its flag says so.
+abbrev pub short_of : List ℕ → Bool → Bool → List ℕ
+short_of raw lb le_ =
+  let base0 : List ℕ = trim (take 8 raw) in
+  let ext0 : List ℕ = trim (take 3 (drop 8 raw)) in
+  let base : List ℕ = cond lb (lower base0) base0 in
+  let ext : List ℕ = cond le_ (lower ext0) ext0 in
+  let full : List ℕ = elim ext [ [] ↦ base | x ∷ xs ↦ base ++ (46 ∷ (x ∷ xs)) ] in
+  oem (first5 full)
+
+-- The checksum of a short name that its long name's entries repeat.
+unfoldable pub sum_from : List ℕ → ℕ → ℕ
+sum_from [] s = s
+sum_from (b ∷ bs) s = sum_from bs ((s % 2 * 128 + s / 2 + b) % 256)
+
+abbrev pub checksum : List ℕ → ℕ
+checksum raw = sum_from raw 0
+
+-- ---- Long names
+
+-- The 13 UTF-16 units of a long-name entry at `o`.
+abbrev pub units : List ℕ → ℕ → List ℕ
+units bs o =
+  le bs (o + 1) 2 ∷ le bs (o + 3) 2 ∷ le bs (o + 5) 2 ∷ le bs (o + 7) 2 ∷ le bs (o + 9) 2
+  ∷ le bs (o + 14) 2 ∷ le bs (o + 16) 2 ∷ le bs (o + 18) 2 ∷ le bs (o + 20) 2 ∷ le bs (o + 22) 2 ∷ le bs (o + 24) 2
+  ∷ le bs (o + 28) 2 ∷ le bs (o + 30) 2 ∷ []
+
+-- The long name read so far: its units, the checksum of the run, and the order of the last entry; 0 for none.
+pub record Run : Type 0 where
+  pub buf : List ℕ
+  pub sum : ℕ
+  pub index : ℕ
+
+abbrev pub no_run : Run
+no_run = record { buf = []; sum = 0; index = 0 }
+
+-- A long-name entry at `o`. The one with bit 6 starts a run of as many entries as its order says; each next one must
+-- have the order one less and the same checksum, or the run is dropped.
+abbrev pub add_part : Run → List ℕ → ℕ → Run
+add_part r bs o =
+  let order : ℕ = at bs o in
+  let index : ℕ = order % 32 in
+  let sum : ℕ = at bs (o + 13) in
+  let put : List ℕ → List ℕ = λ buf. take (13 * (index - 1)) buf ++ units bs o ++ drop (13 * index) buf in
+  cond (eqb index 0) no_run (
+  cond (eqb (order / 64 % 2) 1) (record { buf = put (replicate (13 * index) 0); sum = sum; index = index }) (
+  cond (eqb r.index 0 || not (eqb index (r.index - 1)) || not (eqb sum r.sum)) no_run (
+  record { buf = put r.buf; sum = r.sum; index = index })))
+
+-- The units without the padding at the end: 0 and 65535.
+abbrev pub unpad : List ℕ → List ℕ
+unpad l = take (keep_upto (λ c. eqb c 0 || eqb c 65535) l 0 0) l
+
+-- The halves of a pair of UTF-16 units that stands for one character.
+abbrev pub high : ℕ → Bool
+high u = leb 55296 u && ltb u 56320
+abbrev pub low : ℕ → Bool
+low u = leb 56320 u && ltb u 57344
+
+-- The character at index `i` of UTF-16 units, and how many units it takes: a unit of a broken pair stands for 65533.
+abbrev pub decode_at : List ℕ → ℕ → ℕ × ℕ
+decode_at l i =
+  let u : ℕ = at l i in
+  let w : ℕ = at l (i + 1) in
+  cond (high u && ltb (i + 1) (length l) && low w) (65536 + (u - 55296) * 1024 + (w - 56320), 2)
+    (cond (leb 55296 u && ltb u 57344) 65533 u, 1)
+
+-- UTF-16 units as characters, from index `i` on, in at most `fuel` characters.
+unfoldable pub utf16_from : List ℕ → ℕ → ℕ → List ℕ
+utf16_from l i zero = []
+utf16_from l i (suc fuel) =
+  cond (ltb i (length l)) ((decode_at l i).0 ∷ utf16_from l (i + (decode_at l i).1) fuel) []
+
+-- Each character takes one unit or more, so the fuel never runs out first.
+abbrev pub utf16 : List ℕ → List ℕ
+utf16 l = utf16_from l 0 (length l)
+
+-- The long name that a run gives a short entry: none unless the run ended at order 1 with the right checksum.
+abbrev pub long_of : Run → List ℕ → List ℕ
+long_of r raw = cond (eqb r.index 1 && eqb r.sum (checksum raw)) (utf16 (unpad r.buf)) []
+
+-- ---- Entries
+
+-- The attributes that mark a long-name entry, and a volume label.
+abbrev pub is_long : ℕ → Bool
+is_long a = eqb (a % 16) 15
+abbrev pub is_label : ℕ → Bool
+is_label a = eqb (a / 8 % 2) 1
+abbrev pub is_dir : ℕ → Bool
+is_dir a = eqb (a / 16 % 2) 1
+
+-- The short entry at index `i`, after the run `r` that began at index `j`.
+abbrev pub entry_at : List ℕ → ℕ → Bool → ℕ → Run → Entry
+entry_at bs i hi32 j r =
+  let o : ℕ = 32 * i in
+  let raw : List ℕ = take 11 (drop o bs) in
+  let flags : ℕ = at bs (o + 12) in
+  let short : List ℕ = short_of raw false false in
+  let long : List ℕ = long_of r raw in
+  record {
+    name = elim long [ [] ↦ short_of raw (eqb (flags / 8 % 2) 1) (eqb (flags / 16 % 2) 1) | c ∷ cs ↦ c ∷ cs ];
+    short = raw; short_name = short; attrs = at bs (o + 11);
+    first = cond hi32 (le bs (o + 20) 2 * 65536) 0 + le bs (o + 26) 2;
+    size = le bs (o + 28) 4; at_index = i; from_index = j }
+
+-- The entries of a directory's bytes from index `i` on, after a run `r` of long-name entries that began at `j`, in at
+-- most `fuel` steps. The bytes end at an entry whose first byte is 0, or where no whole entry is left.
+unfoldable pub scan : List ℕ → Bool → ℕ → ℕ → Run → ℕ → List Entry
+scan bs hi32 i j r zero = []
+scan bs hi32 i j r (suc fuel) =
+  let o : ℕ = 32 * i in
+  let first : ℕ = at bs o in
+  let a : ℕ = at bs (o + 11) in
+  cond (ltb (length bs) (o + 32) || eqb first 0) [] (
+  cond (eqb first 229 || (not (is_long a) && is_label a)) (scan bs hi32 (suc i) (suc i) no_run fuel) (
+  cond (is_long a) (scan bs hi32 (suc i) j (add_part r bs o) fuel) (
+  entry_at bs i hi32 j r ∷ scan bs hi32 (suc i) (suc i) no_run fuel)))
+
+-- All the entries of a directory. Each step reads one entry of 32 bytes, so the fuel never runs out first.
+abbrev pub entries : List ℕ → Bool → List Entry
+entries bs hi32 = scan bs hi32 0 0 no_run (length bs / 32 + 1)

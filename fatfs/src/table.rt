@@ -1,0 +1,150 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The file allocation table, and chains of clusters.
+
+use crate::boot::le_at;
+use crate::{Device, Error, FileSystem, Geometry};
+
+/// The number in the `n` bytes of `dev` from `off` on, with 0 for a byte past its end.
+#[total]
+pub fn read_le<D: Device>(dev: &D, off: u64, n: usize) -> Result<u64, Error>
+    requires { (n ≤ 4) × (off < 2 ^ 60) }
+    ensures { specs.Got (D-Device.faulty dev.now) result (Ok (specs.le (D-Device.bytes dev.now) off n)) }
+{
+    let size = dev.size();
+    let mut t = [0u8; 4];
+    if off + 4 <= size {
+        match dev.read_at(off, &mut t) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        return Ok(le_at(&t, 0, n));
+    }
+    let mut j = 0;
+    while j < 4 {
+        if off + (j as u64) < size {
+            let mut one = [0u8; 1];
+            match dev.read_at(off + j as u64, &mut one) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            t[j] = one[0];
+        }
+        j += 1;
+    }
+    Ok(le_at(&t, 0, n))
+}
+
+/// The low 12 bits of `v` for an even cluster, the high 12 for an odd one.
+#[total]
+fn half(v: u64, n: u64) -> u64
+    ensures { result ≡ cond (eqb (n % 2) 0) (v % 4096) (v / 16) }
+{
+    if n % 2 == 0 { v % 4096 } else { v / 16 }
+}
+
+/// The entry of cluster `n`, as the table stores it.
+#[total]
+pub fn raw<D: Device>(fs: &FileSystem<D>, n: u64) -> Result<u64, Error>
+    requires { n < 2 ^ 32 }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (Ok (specs.raw (D-Device.bytes fs.now.0) fs.now.1 n)) }
+{
+    let g = &fs.g;
+    if g.kind == 12 {
+        return match read_le(&fs.dev, g.fat_at + n + n / 2, 2) {
+            Ok(v) => Ok(half(v, n)),
+            Err(e) => Err(e),
+        };
+    }
+    if g.kind == 16 {
+        return read_le(&fs.dev, g.fat_at + 2 * n, 2);
+    }
+    match read_le(&fs.dev, g.fat_at + 4 * n, 4) {
+        Ok(v) => Ok(v % 268435456),
+        Err(e) => Err(e),
+    }
+}
+
+/// The largest number of the table's kind.
+#[total]
+pub fn top(g: &Geometry) -> u64
+    ensures { result ≡ specs.top g.now }
+{
+    if g.kind == 12 { 4095 } else if g.kind == 16 { 65535 } else { 268435455 }
+}
+
+/// The cluster after `n` in its chain, or none at its end.
+#[total]
+pub fn step<D: Device>(fs: &FileSystem<D>, n: u64) -> Result<Option<u64>, Error>
+    requires { n < 2 ^ 32 }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.step (D-Device.bytes fs.now.0) fs.now.1 n) }
+{
+    let t = top(&fs.g);
+    if fs.g.kind == 32 && t - 8 <= n {
+        return Err(Error::Chain(n));
+    }
+    let v = match raw(fs, n) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if t - 7 <= v {
+        return Ok(None);
+    }
+    if 2 <= v && v < fs.g.clusters + 2 {
+        return Ok(Some(v));
+    }
+    Err(Error::Chain(n))
+}
+
+/// The chain of clusters from `n`, to its end: an error at a free, bad or foreign entry, or past as many clusters as
+/// the volume has.
+#[total]
+pub fn chain<D: Device>(fs: &FileSystem<D>, n: u64) -> Result<Vec<u32>, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.chain (D-Device.bytes fs.now.0) fs.now.1 n) }
+{
+    if n < 2 || fs.g.clusters + 2 <= n {
+        return Err(Error::Chain(n));
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut cur = n;
+    let mut fuel = fs.g.clusters;
+    while fuel > 0 {
+        out.push(cur as u32);
+        match step(fs, cur) {
+            Ok(o) => match o {
+                Some(m) => cur = m,
+                None => return Ok(out),
+            },
+            Err(e) => return Err(e),
+        }
+        fuel -= 1;
+    }
+    Err(Error::Loop(cur))
+}
+
+/// 1 for a free cluster's entry, 0 for any other.
+#[total]
+fn one_if_free(v: u64) -> u64
+    ensures { result ≡ cond (eqb v 0) 1 0 }
+{
+    if v == 0 { 1 } else { 0 }
+}
+
+/// The number of free clusters, counted in the active table.
+#[total]
+pub fn free_clusters<D: Device>(fs: &FileSystem<D>) -> Result<u64, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (Ok (specs.free (D-Device.bytes fs.now.0) fs.now.1)) }
+{
+    let mut n: u64 = 0;
+    let mut i: u64 = 0;
+    while i < fs.g.clusters {
+        let v = match raw(fs, i + 2) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        n += one_if_free(v);
+        i += 1;
+    }
+    Ok(n)
+}

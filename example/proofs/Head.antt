@@ -1,0 +1,33 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `head` reads the tree's bytes, by the library's theorem `read-in-tree`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Head ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Err, List, Ok, drop, false, inl, inr, refl, take, true, ℕ, ◌%◌, ◌-◌, ◌≡◌
+from Rattle.example.crate.needs use head-head-returns-goal
+from Rattle.fatfs.specs.Lemmas.Files use read-in-tree
+from Rattle.fatfs.specs.Boot use Got
+from Rattle.fatfs.specs.Read use File, min3, read_file, start
+from native.Nat use zero-mod
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub head-head-returns {𝓁} : head-head-returns-goal {𝓁}
+head-head-returns known c h =
+  let n : ℕ = known.args.n in
+  let size : ℕ = known.args.e.now.size in
+  let cl : ℕ = known.args.fs.now.1.cluster in
+  let S = known.sane-_cluster.ensures.sane in
+  let a : size - 0 ≡ size = omega in
+  let b : cl - 0 % cl ≡ cl = omega (zero-mod cl) in
+  let M : min3 n (size - 0) (cl - 0 % cl) ≡ min3 n size cl = rw (a, b) refl in
+  let P = read-in-tree known.args.fs.now.0.data known.args.fs.now.1 known.args.e.now c 0 n S h
+    ∙ ap (λ k. Ok (take k c)) M in
+  let T = known.read.ensures.value in
+  let G : File → Type 0 = λ f.
+    Got false known.read.result (read_file known.args.fs.now.0.data known.args.fs.now.1 f.first f.size f.pos n) in
+  let T2 : G (start known.args.e.now.first size) = subst G known.to_file-f.ensures.value T in
+  elim T2 [ inl p ↦ p ∙ P | inr p ↦ absurd (cc p.0) ]

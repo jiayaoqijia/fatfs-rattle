@@ -1,0 +1,153 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What each reading function answers, for any bytes of a device: the entries of a directory, the step along a path,
+-- the bytes of a file at a position, and the number of free clusters. A directory is named by its first cluster, 0
+-- for the root. A path is split at "/", and its empty parts are passed over; "." and ".." are not steps of a path.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Boot use Geometry
+from Rattle.fatfs.specs.Entries use Entry, entries, is_dir
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, clusters, free_count, in_volume, step
+from Rattle.fatfs.types use Short
+from std.Option use Option, none, some
+from std.Logic use ◌⊎◌
+from Rattle.fatfs.specs.Tree use is_dot, root_bytes, upper
+from Rattle.fatfs.types use Chain, Error, IsDir, NotDir, NotFound
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- Directories
+
+-- The bytes of the directory whose first cluster is `d`.
+abbrev pub dir_at : List ℕ → Geometry → ℕ → Result (List ℕ) Error
+dir_at bs g d =
+  cond (eqb d 0) (root_bytes bs g) (elim (chain bs g d) [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of bs g cs) ])
+
+-- The entries of that directory, "." and ".." among them, as `iter` gives them.
+abbrev pub entries_at : List ℕ → Geometry → ℕ → Result (List Entry) Error
+entries_at bs g d = elim (dir_at bs g d) [ Err e ↦ Err e | Ok b ↦ Ok (entries b (eqb g.kind 32)) ]
+
+-- ---- Names as UTF-8: each character of a name is below 1114112, so the last case keeps all of its bits.
+
+abbrev pub utf8_of : ℕ → List ℕ
+utf8_of c =
+  cond (ltb c 128) (c ∷ []) (
+  cond (ltb c 2048) ((192 + c / 64) ∷ (128 + c % 64) ∷ []) (
+  cond (ltb c 65536) ((224 + c / 4096) ∷ (128 + c / 64 % 64) ∷ (128 + c % 64) ∷ []) (
+  (240 + c / 262144 % 8) ∷ (128 + c / 4096 % 64) ∷ (128 + c / 64 % 64) ∷ (128 + c % 64) ∷ [])))
+
+unfoldable pub utf8 : List ℕ → List ℕ
+utf8 [] = []
+utf8 (c ∷ cs) = utf8_of c ++ utf8 cs
+
+unfoldable pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (y ∷ ys) = false
+same_bytes (x ∷ xs) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+-- The name of an entry as UTF-8: the long name if there is one, else the short name.
+abbrev pub utf8_name : Entry → List ℕ
+utf8_name e = cond (eqb (length e.name) 0) (utf8 e.short_name) (utf8 e.name)
+
+-- A name of an entry is the part of a path, ignoring the case of ASCII letters: its long name or its short name.
+abbrev pub matches : Entry → List ℕ → Bool
+matches e part = same_bytes (upper (utf8 e.name)) (upper part) || same_bytes (upper (utf8 e.short_name)) (upper part)
+
+-- The first entry that a part of a path names, passing over "." and "..", and what a lookup keeps of it.
+abbrev pub brief : Result Entry Error → Result (ℕ × ℕ × ℕ) Error
+brief r = elim r [ Err e ↦ Err e | Ok e ↦ Ok (e.attrs, e.first, e.size) ]
+
+unfoldable pub find : List Entry → List ℕ → Result Entry Error
+find [] part = Err NotFound
+find (e ∷ es) part = cond (not (is_dot e) && matches e part) (Ok e) (find es part)
+
+-- ---- Paths
+
+-- The parts of a path between its "/", without the empty ones; `cur` is the part read so far.
+unfoldable pub parts_from : List ℕ → List ℕ → List (List ℕ)
+parts_from [] cur = cond (eqb (length cur) 0) [] (cur ∷ [])
+parts_from (c ∷ cs) cur =
+  cond (eqb c 47) (cond (eqb (length cur) 0) (parts_from cs []) (cur ∷ parts_from cs [])) (parts_from cs (cur ++ (c ∷ [])))
+
+abbrev pub parts : List ℕ → List (List ℕ)
+parts p = parts_from p []
+
+-- The entry that a part names in the directory at `d`.
+abbrev pub step_in : List ℕ → Geometry → ℕ → List ℕ → Result Entry Error
+step_in bs g d part = elim (entries_at bs g d) [ Err e ↦ Err e | Ok es ↦ find es part ]
+
+-- The directory that the parts lead to from the directory at `d`; each step must name a directory.
+unfoldable pub walk : List ℕ → Geometry → ℕ → List (List ℕ) → Result ℕ Error
+walk bs g d [] = Ok d
+walk bs g d (p ∷ ps) =
+  elim (step_in bs g d p) [ Err e ↦ Err e | Ok e ↦ cond (is_dir e.attrs) (walk bs g e.first ps) (Err NotDir) ]
+
+-- `open_dir`: the first cluster of the directory at the path.
+abbrev pub open_dir : List ℕ → Geometry → ℕ → List ℕ → Result ℕ Error
+open_dir bs g d path = walk bs g d (parts path)
+
+-- `open_file`: the entry of the file at the path; an empty path names nothing.
+abbrev pub open_file : List ℕ → Geometry → ℕ → List ℕ → Result Entry Error
+open_file bs g d path =
+  let ps : List (List ℕ) = parts path in
+  cond (eqb (length ps) 0) (Err NotFound) (
+  elim (walk bs g d (take (length ps - 1) ps)) [
+    Err e ↦ Err e
+  | Ok d2 ↦ elim (step_in bs g d2 (get_or ps (length ps - 1) [])) [
+      Err e ↦ Err e | Ok e ↦ cond (is_dir e.attrs) (Err IsDir) (Ok e) ] ])
+
+-- ---- Files
+
+-- The cluster `k` steps along the chain from `n`.
+unfoldable pub along : List ℕ → Geometry → ℕ → ℕ → Result ℕ Error
+along bs g n zero = Ok n
+along bs g n (suc k) =
+  elim (step bs g n) [ Err e ↦ Err e | Ok o ↦ elim o [ none ↦ Err (Short n) | some m ↦ along bs g m k ] ]
+
+-- The cluster at index `k` of a file's chain from `first`.
+abbrev pub cluster_at : List ℕ → Geometry → ℕ → ℕ → Result ℕ Error
+cluster_at bs g first k = cond (not (in_volume g first)) (Err (Chain first)) (along bs g first k)
+
+-- An open file: its first cluster, its size and the position in it, and a cluster that it keeps so that reading on
+-- from where it is does not follow the chain from its start again.
+pub record File : Type 0 where
+  pub first : ℕ
+  pub size : ℕ
+  pub pos : ℕ
+  pub known : Bool
+  pub at : ℕ
+  pub cur : ℕ
+
+-- A file at the start of the chain from `first`, `size` bytes long.
+abbrev pub start : ℕ → ℕ → File
+start first size = record { first = first; size = size; pos = 0; known = false; at = 0; cur = 0 }
+
+-- `open_file`, as the file it opens.
+abbrev pub open_at : List ℕ → Geometry → ℕ → List ℕ → Result File Error
+open_at bs g d path = elim (open_file bs g d path) [ Err e ↦ Err e | Ok e ↦ Ok (start e.first e.size) ]
+
+-- The cluster that a file keeps is the one at its index in the chain, if it keeps one.
+abbrev pub Tracks : List ℕ → Geometry → File → Type 0
+Tracks bs g f = (f.known ≡ false) ⊎ ((in_volume g f.first ≡ true) × (along bs g f.first f.at ≡ Ok f.cur))
+
+-- `read` at position `pos` of a file of `size` bytes, into room for `n` bytes: the bytes up to the end of the file, of
+-- the room, or of the cluster that `pos` is in, whichever comes first.
+abbrev pub min3 : ℕ → ℕ → ℕ → ℕ
+min3 a b c = cond (leb a b) (cond (leb a c) a c) (cond (leb b c) b c)
+
+abbrev pub read_file : List ℕ → Geometry → ℕ → ℕ → ℕ → ℕ → Result (List ℕ) Error
+read_file bs g first size pos n =
+  let k : ℕ = min3 n (size - pos) (g.cluster - pos % g.cluster) in
+  cond (eqb k 0) (Ok []) (
+  elim (cluster_at bs g first (pos / g.cluster)) [
+    Err e ↦ Err e | Ok c ↦ Ok (take k (drop (pos % g.cluster) (cluster_bytes bs g c))) ])
+
+-- `stats`: the number of free clusters, counted in the active table.
+abbrev pub free : List ℕ → Geometry → ℕ
+free bs g = free_count bs g g.clusters

@@ -1,0 +1,83 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The numbers of a boot sector that passes its checks are small, and its parts lie in order within the device.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, not, take,
+    true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, kind_by, kind_of, kind_ok, per_cluster_ok, sector_size_ok
+from native.Nat use mul-le-mul, add-mul, div-add-mod', div-le_self, div-mul-le_self, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_assoc,
+    mul_comm
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- A number rounded up to whole parts of `s` is at least the number.
+pub ceil-ge : (x s : ℕ) → 0 < s → x ≤ (x + s - 1) / s * s
+ceil-ge x s p =
+  let d = div-add-mod' (x + s - 1) s in
+  let m : (x + s - 1) % s < s = mod-lt (x + s - 1) p in
+  omega (d, m)
+
+pub kind-ok : (b : Bool) (n : ℕ) → kind_ok (kind_by b n) ≡ true
+kind-ok b n = grind
+
+pub small-clusters : (b : Bool) (n : ℕ) → (b ≡ true → n ≤ 268435445) → (b ≡ false → n < 65525) → n ≤ 268435445
+small-clusters true n h g = h refl
+small-clusters false n h g = omega (g refl)
+
+pub small-16 : (b : Bool) (n : ℕ) → (b ≡ false → n < 65525) → eqb (kind_by b n) 32 ≡ false → n < 65525
+small-16 true n g k = absurd (cc k)
+small-16 false n g k = g refl
+
+pub sane-of : (b : Bool) (sector per reserved fats re spf active rc total size : ℕ)
+  → sector_size_ok sector ≡ true → per_cluster_ok per ≡ true → reserved < 65536 → fats < 256 → re < 65536
+  → spf < 2 ^ 32 → active < fats → rc < 2 ^ 32 → total < 2 ^ 32
+  → reserved + fats * spf + (re * 32 + sector - 1) / sector < total → total * sector ≤ size
+  → (b ≡ true → (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per ≤ 268435445)
+  → (b ≡ false → (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per < 65525)
+  → Sane (record {
+      sector = sector; per_cluster = per; cluster = sector * per;
+      kind = kind_by b ((total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per);
+      fat_at = (reserved + active * spf) * sector; root_at = (reserved + fats * spf) * sector; root_bytes = re * 32;
+      root_cluster = rc; data_at = (reserved + fats * spf + (re * 32 + sector - 1) / sector) * sector;
+      clusters = (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per; total = total }) size
+sane-of b sector per reserved fats re spf active rc total size h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 =
+  let s1 : (512 ≤ sector) × (sector ≤ 4096) = grind (h1) in
+  let p1 : (1 ≤ per) × (per ≤ 128) = grind (h2) in
+  let rs : ℕ = (re * 32 + sector - 1) / sector in
+  let a : ℕ = reserved + fats * spf in
+  let first : ℕ = a + rs in
+  let n : ℕ = (total - first) / per in
+  let asp : active * spf ≤ fats * spf = mul-le-mul_right spf (omega h7) in
+  let fa : (reserved + active * spf) * sector ≤ a * sector = mul-le-mul_right sector (omega asp) in
+  let cg : re * 32 ≤ rs * sector = ceil-ge (re * 32) sector (omega s1) in
+  let ra : a * sector + re * 32 ≤ first * sector = omega (cg, add-mul a rs sector) in
+  let fl : first * sector ≤ first * 4096 = mul-le-mul_left first s1.1 in
+  let dl : first * sector < 2 ^ 44 = omega (fl, h10, h9) in
+  let nl : n ≤ total - first = div-le_self (total - first) per in
+  let nm : n * per ≤ total - first = div-mul-le_self (total - first) per in
+  let ns : n * per * sector ≤ (total - first) * sector = mul-le-mul_right sector nm in
+  let e1 : n * (sector * per) ≡ n * per * sector = ap (λ x. n * x) (mul_comm sector per) ∙ sym (mul_assoc n per sector) in
+  let e2 : first * sector + (total - first) * sector ≡ total * sector = sym (add-mul first (total - first) sector) ∙ ap (λ x. x * sector) (omega h10) in
+  let cl : n ≤ 268435445 = small-clusters b n h12 h13 in
+  ( s1.0, s1.1, p1.0, p1.1, refl, kind-ok b n, small-16 b n h13, fa, ra, omega h5, dl, h8, cl, h9, h11
+  , omega (e1, ns, e2), λ _. cl )
+
+-- A cluster of the volume lies in the device, and is at most 512 KiB.
+pub cluster-fits : (g : Geometry) (size n : ℕ) → Sane g size → 2 ≤ n → n < g.clusters + 2
+  → (g.data_at + (n - 2) * g.cluster + g.cluster ≤ size) × (g.cluster ≤ 2 ^ 22)
+cluster-fits g size n s h1 h2 =
+  let a : (n - 2) * g.cluster + g.cluster ≤ g.clusters * g.cluster =
+    let m : (n - 2 + 1) * g.cluster ≤ g.clusters * g.cluster = mul-le-mul_right g.cluster (omega h2) in
+    omega (m, add-mul (n - 2) 1 g.cluster) in
+  let c : g.sector * g.per_cluster ≤ 4096 * 128 = mul-le-mul s.1 s.3 in
+  (omega (a, s.15, s.14), omega (c, s.4))
+
+-- The root directory of FAT12 and FAT16 lies in the device, and is at most 2 MiB.
+pub root-fits : (g : Geometry) (size : ℕ) → Sane g size → (g.root_at + g.root_bytes ≤ size) × (g.root_bytes ≤ 2 ^ 22)
+root-fits g size s = (omega (s.8, s.14, s.15), omega s.9)
+
+-- A cluster has bytes.
+pub cluster-pos : (g : Geometry) (size : ℕ) → Sane g size → 512 ≤ g.cluster
+cluster-pos g size s = grind (s.0, s.2, s.4)

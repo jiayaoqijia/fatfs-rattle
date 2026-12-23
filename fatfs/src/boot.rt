@@ -1,0 +1,183 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The boot sector, and the sector of hints of FAT32.
+
+use crate::{BootFault, Device, Error, Geometry};
+
+/// The number in the `n` bytes of `b` from `i` on, the least significant byte first.
+#[total]
+pub fn le_at(b: &[u8], i: usize, n: usize) -> u64
+    requires { (i + n ≤ length b.now) × (n ≤ 8) }
+    ensures { result ≡ specs.le b.now i n }
+    ensures small { result < 256 ^ n }
+{
+    let mut v: u64 = 0;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        v = v * 256 + b[i + k] as u64;
+    }
+    v
+}
+
+/// `a` if `c`, else `b`.
+#[total]
+fn pick(c: bool, a: u64, b: u64) -> u64
+    ensures { result ≡ cond c a b }
+{
+    if c { a } else { b }
+}
+
+#[total]
+fn kind_by(is32: bool, clusters: u64) -> u64
+    ensures { result ≡ specs.kind_by is32 clusters }
+{
+    if is32 { 32 } else if clusters < 4085 { 12 } else { 16 }
+}
+
+#[total]
+fn active_of(flags: u64) -> u64
+    ensures { result ≡ cond (eqb (flags / 128 % 2) 0) 0 (flags % 16) }
+{
+    if flags / 128 % 2 == 0 { 0 } else { flags % 16 }
+}
+
+#[total]
+fn fault(f: BootFault) -> Result<Geometry, Error>
+    ensures { result ≡ specs.fault f }
+{
+    Err(Error::Boot(f))
+}
+
+/// What the boot sector `b` says, on a device of `size` bytes.
+#[total]
+fn check(b: &[u8], size: u64) -> Result<Geometry, Error>
+    requires { length b.now ≡ 512 }
+    ensures { result ≡ specs.checks b.now size }
+    ensures sane { (g : _) → result ≡ Ok g → specs.Sane g size }
+{
+    let sector = le_at(b, 11, 2);
+    let per_cluster = b[13] as u64;
+    let reserved = le_at(b, 14, 2);
+    let fats = b[16] as u64;
+    let root_entries = le_at(b, 17, 2);
+    let total16 = le_at(b, 19, 2);
+    let spf16 = le_at(b, 22, 2);
+    let total32 = le_at(b, 32, 4);
+    let is32 = spf16 == 0;
+    let spf = pick(is32, le_at(b, 36, 4), spf16);
+    let flags = pick(is32, le_at(b, 40, 2), 0);
+    let version = pick(is32, le_at(b, 42, 2), 0);
+    let root_cluster = pick(is32, le_at(b, 44, 4), 0);
+    let info = pick(is32, le_at(b, 48, 2), 0);
+    let backup = pick(is32, le_at(b, 50, 2), 0);
+    let total = pick(total16 == 0, total32, total16);
+    if !(b[510] == 85 && b[511] == 170) {
+        return fault(BootFault::Signature);
+    }
+    if !(sector == 512 || sector == 1024 || sector == 2048 || sector == 4096) {
+        return fault(BootFault::SectorSize);
+    }
+    if !(per_cluster == 1 || per_cluster == 2 || per_cluster == 4 || per_cluster == 8 || per_cluster == 16
+        || per_cluster == 32 || per_cluster == 64 || per_cluster == 128)
+    {
+        return fault(BootFault::ClusterSize);
+    }
+    if reserved == 0 {
+        return fault(BootFault::Reserved);
+    }
+    if fats == 0 {
+        return fault(BootFault::FatCount);
+    }
+    if is32 && root_entries != 0 {
+        return fault(BootFault::RootEntries);
+    }
+    if !is32 && root_entries == 0 {
+        return fault(BootFault::RootEntries);
+    }
+    if is32 && total16 != 0 {
+        return fault(BootFault::TotalSectors);
+    }
+    if (total16 == 0) == (total32 == 0) {
+        return fault(BootFault::TotalSectors);
+    }
+    if is32 && spf == 0 {
+        return fault(BootFault::FatSize);
+    }
+    if version != 0 {
+        return fault(BootFault::Version);
+    }
+    let root_sectors = (root_entries * 32 + sector - 1) / sector;
+    let first_data = reserved + fats * spf + root_sectors;
+    if total <= first_data {
+        return fault(BootFault::Small);
+    }
+    if is32 && reserved <= backup {
+        return fault(BootFault::Backup);
+    }
+    if is32 && reserved <= info {
+        return fault(BootFault::Info);
+    }
+    let clusters = (total - first_data) / per_cluster;
+    let kind = kind_by(is32, clusters);
+    if !is32 && 65525 <= clusters {
+        return fault(BootFault::Kind);
+    }
+    if is32 && 268435445 < clusters {
+        return fault(BootFault::Clusters);
+    }
+    let active = active_of(flags);
+    if fats <= active {
+        return fault(BootFault::ActiveFat);
+    }
+    if size < total * sector {
+        return fault(BootFault::Device);
+    }
+    Ok(Geometry {
+        sector,
+        per_cluster,
+        cluster: sector * per_cluster,
+        kind,
+        fat_at: (reserved + active * spf) * sector,
+        root_at: (reserved + fats * spf) * sector,
+        root_bytes: root_entries * 32,
+        root_cluster,
+        data_at: first_data * sector,
+        clusters,
+        total,
+    })
+}
+
+/// What the boot sector of `dev` says, and the checks of the sector of hints of FAT32.
+#[total]
+pub fn read_geometry<D: Device>(dev: &D) -> Result<Geometry, Error>
+    ensures { specs.Got (D-Device.faulty dev.now) result (specs.volume (D-Device.bytes dev.now)) }
+    ensures sane { (g : _) → result ≡ Ok g → specs.Sane g (length (D-Device.bytes dev.now)) }
+{
+    let size = dev.size();
+    if size < 512 {
+        return fault(BootFault::Device);
+    }
+    let mut b = [0u8; 512];
+    match dev.read_at(0, &mut b) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let g = match check(&b, size) {
+        Ok(g) => g,
+        Err(e) => return Err(e),
+    };
+    if le_at(&b, 22, 2) == 0 {
+        let at = le_at(&b, 48, 2) * le_at(&b, 11, 2);
+        let mut s = [0u8; 512];
+        match dev.read_at(at, &mut s) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        if !(le_at(&s, 0, 4) == 1096897106 && le_at(&s, 484, 4) == 1631679090 && le_at(&s, 508, 4) == 2857697280) {
+            return fault(BootFault::InfoSignature);
+        }
+    }
+    Ok(g)
+}

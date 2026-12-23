@@ -1,0 +1,171 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Walks ⦃this_target : ThisTarget⦄ where
+
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The walk along a path, one directory at a time: each step reads the directory, finds the part in it, and goes on
+-- if what it found is a directory.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌/◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, drop_next, has_some
+from Rattle.fatfs.crate.needs use
+    read-walk-loop-i-preserved-goal, read-walk-returns-goal, read-walk-returns-in-Err-goal,
+    read-walk-returns-in-Err-2-goal, read-walk-returns-then-a-ne1-goal
+from Rattle.fatfs.crate.proofs.Paths use drop-past
+from Rattle.fatfs.specs.Boot use Geometry, Got
+from Rattle.fatfs.specs.Entries use Entry, is_dir
+from Rattle.fatfs.specs.Read use brief, entries_at, find, step_in, walk
+from Rattle.fatfs.types use Error, Io, NotDir
+from native.List use get_elem?, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What the walk does with what a lookup found.
+abbrev pub after : List ℕ → Geometry → List (List ℕ) → Result (ℕ × ℕ × ℕ) Error → Result ℕ Error
+after bs g ps r = elim r [ Err e ↦ Err e | Ok t ↦ cond (is_dir t.0) (walk bs g t.1 ps) (Err NotDir) ]
+
+pub walk-err : (bs : List ℕ) (g : Geometry) (d : ℕ) (p : List ℕ) (ps : List (List ℕ)) (e : Error)
+  → entries_at bs g d ≡ Err e → walk bs g d (p ∷ ps) ≡ Err e
+unfolding walk
+walk-err bs g d p ps e h = rw h refl
+
+pub walk-ok : (bs : List ℕ) (g : Geometry) (d : ℕ) (p : List ℕ) (ps : List (List ℕ)) (es : List Entry)
+  → entries_at bs g d ≡ Ok es → walk bs g d (p ∷ ps) ≡ after bs g ps (brief (find es p))
+unfolding walk
+walk-ok bs g d p ps es h = rw h (go (find es p))
+  where
+    go : (r : Result Entry Error)
+      → elim r [ Err e ↦ Err e | Ok e ↦ cond (is_dir e.attrs) (walk bs g e.first ps) (Err NotDir) ] ≡ after bs g ps (brief r)
+    go (Err e) = refl
+    go (Ok e) = refl
+
+-- The rest of the path after `i` of its first `n` parts.
+pub rest-step : (ps : List (List ℕ)) (n i : ℕ) (p : List ℕ) → i < n → get_elem? ps i ≡ Some p
+  → drop i (take n ps) ≡ p ∷ drop (i + 1) (take n ps)
+rest-step ps n i p lt h = drop_next (take n ps) i (rw (at_take ps n i lt) h)
+
+pub rest-end : (ps : List (List ℕ)) (n : ℕ) → drop n (take n ps) ≡ []
+rest-end ps n = drop-past (take n ps) n (grind (lengths))
+
+-- A fault of the device that a step meets is a fault of the walk.
+pub got-lift : (fl : Bool) (e : Error) (x y : Result ℕ Error) → Got fl (Err e) x → (x ≡ Err e → y ≡ Err e) → Got fl (Err e) y
+got-lift fl e x y (inl q) f = inl (sym (f (sym q)))
+got-lift fl e x y (inr q) f = inr q
+
+pub got-lift-list : (fl : Bool) (e : Error) (x : Result (List Entry) Error) (y : Result ℕ Error)
+  → Got fl (Err e) x → (x ≡ Err e → y ≡ Err e) → Got fl (Err e) y
+got-lift-list fl e x y (inl q) f = inl (sym (f (sym q)))
+got-lift-list fl e x y (inr q) f = let ei : e ≡ Io = cc q.1 in inr (q.0, rw ei refl)
+
+pub got-ok : (fl : Bool) (a : List Entry) (x : Result (List Entry) Error) → Got fl (Ok a) x → x ≡ Ok a
+got-ok fl a x (inl q) = sym q
+got-ok fl a x (inr q) = absurd (cc q.1)
+
+pub walk-nil : (bs : List ℕ) (g : Geometry) (d : ℕ) → walk bs g d [] ≡ Ok d
+unfolding walk
+walk-nil bs g d = refl
+
+pub read-walk-returns-in-Err {𝓁} : read-walk-returns-in-Err-goal {𝓁}
+read-walk-returns-in-Err generics known =
+  let I = known.loop-i.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let ps = known.args.ps.now in
+  let n : ℕ = known.args.n in
+  let i : ℕ = known.loop-i.i in
+  let lt : i < length ps = omega (known.loop-i-test.is, known.requires) in
+  let at = has_some ps i lt in
+  let p = at.0 in
+  let e : Error = known.in-Err.field-0 in
+  let G : Got fl (Err e) (entries_at bs g known.loop-i.cur) =
+    subst (λ r. Got fl r (entries_at bs g known.loop-i.cur)) known.in-Err.is known.dir_entries.ensures.value in
+  let R = rest-step ps n i p known.loop-i-test.is at.1 in
+  got-lift-list fl e (entries_at bs g known.loop-i.cur) (walk bs g known.args.d (take n ps)) G
+    (λ h. sym I.1 ∙ ap (walk bs g known.loop-i.cur) R ∙ walk-err bs g known.loop-i.cur p (drop (i + 1) (take n ps)) e h)
+
+pub read-walk-returns-in-Err-2 {𝓁} : read-walk-returns-in-Err-2-goal {𝓁}
+read-walk-returns-in-Err-2 generics known =
+  let I = known.loop-i.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let ps = known.args.ps.now in
+  let n : ℕ = known.args.n in
+  let i : ℕ = known.loop-i.i in
+  let cur : ℕ = known.loop-i.cur in
+  let p = known.element-ps.value in
+  let es = known.in-Ok.field-0 in
+  let rest = drop (i + 1) (take n ps) in
+  let E : entries_at bs g cur ≡ Ok es =
+    got-ok fl es (entries_at bs g cur) (subst (λ r. Got fl r (entries_at bs g cur)) known.in-Ok.is known.dir_entries.ensures.value) in
+  let B : brief (find es p) ≡ known.find.result =
+    rw (← known.deref.ensures.value, ← known.deref-2.ensures.value) (sym known.find.ensures.value) in
+  let W : walk bs g known.args.d (take n ps) ≡ after bs g rest known.find.result =
+    sym I.1 ∙ ap (walk bs g cur) (rest-step ps n i p known.loop-i-test.is known.element-ps.is)
+      ∙ walk-ok bs g cur p rest es E ∙ ap (after bs g rest) B in
+  inl (sym (W ∙ ap (after bs g rest) known.in-Err-find.is))
+
+pub read-walk-returns-then-a-ne1 {𝓁} : read-walk-returns-then-a-ne1-goal {𝓁}
+read-walk-returns-then-a-ne1 generics known =
+  let I = known.loop-i.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let ps = known.args.ps.now in
+  let n : ℕ = known.args.n in
+  let i : ℕ = known.loop-i.i in
+  let cur : ℕ = known.loop-i.cur in
+  let p = known.element-ps.value in
+  let es = known.in-Ok.field-0 in
+  let rest = drop (i + 1) (take n ps) in
+  let E : entries_at bs g cur ≡ Ok es =
+    got-ok fl es (entries_at bs g cur) (subst (λ r. Got fl r (entries_at bs g cur)) known.in-Ok.is known.dir_entries.ensures.value) in
+  let B : brief (find es p) ≡ known.find.result =
+    rw (← known.deref.ensures.value, ← known.deref-2.ensures.value) (sym known.find.ensures.value) in
+  let W : walk bs g known.args.d (take n ps) ≡ after bs g rest known.find.result =
+    sym I.1 ∙ ap (walk bs g cur) (rest-step ps n i p known.loop-i-test.is known.element-ps.is)
+      ∙ walk-ok bs g cur p rest es E ∙ ap (after bs g rest) B in
+  let t = known.in-Ok-find.field-0 in
+  let nd : is_dir t.0 ≡ false = grind (known.if-a-ne1.is) in
+  inl (sym (W ∙ ap (after bs g rest) known.in-Ok-find.is ∙ rw nd refl))
+
+pub read-walk-loop-i-preserved {𝓁} : read-walk-loop-i-preserved-goal {𝓁}
+read-walk-loop-i-preserved generics known =
+  let I = known.loop-i.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let ps = known.args.ps.now in
+  let n : ℕ = known.args.n in
+  let i : ℕ = known.loop-i.i in
+  let cur : ℕ = known.loop-i.cur in
+  let p = known.element-ps.value in
+  let es = known.in-Ok.field-0 in
+  let rest = drop (i + 1) (take n ps) in
+  let E : entries_at bs g cur ≡ Ok es =
+    got-ok fl es (entries_at bs g cur) (subst (λ r. Got fl r (entries_at bs g cur)) known.in-Ok.is known.dir_entries.ensures.value) in
+  let B : brief (find es p) ≡ known.find.result =
+    rw (← known.deref.ensures.value, ← known.deref-2.ensures.value) (sym known.find.ensures.value) in
+  let W : walk bs g known.args.d (take n ps) ≡ after bs g rest known.find.result =
+    sym I.1 ∙ ap (walk bs g cur) (rest-step ps n i p known.loop-i-test.is known.element-ps.is)
+      ∙ walk-ok bs g cur p rest es E ∙ ap (after bs g rest) B in
+  let t = known.in-Ok-find.field-0 in
+  let yd : is_dir t.0 ≡ true = grind (known.if-a-ne1.is) in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, ei)
+  , ap (λ k. walk bs g t.1 (drop k (take n ps))) ei ∙ sym (W ∙ ap (after bs g rest) known.in-Ok-find.is ∙ rw yd refl) )
+
+pub read-walk-returns {𝓁} : read-walk-returns-goal {𝓁}
+read-walk-returns generics known =
+  let I = known.loop-i.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let ps = known.args.ps.now in
+  let n : ℕ = known.args.n in
+  let cur : ℕ = known.loop-i.cur in
+  let ein : known.loop-i.i ≡ n = omega (known.loop-i-test.is, I.0) in
+  inl (sym (sym I.1 ∙ ap (walk bs g cur) (ap (λ k. drop k (take n ps)) ein ∙ rest-end ps n) ∙ walk-nil bs g cur))

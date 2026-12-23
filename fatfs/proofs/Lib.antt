@@ -1,0 +1,23 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Basics
+pub mod Bounds
+pub mod Chains
+pub mod Files
+pub mod Names
+pub mod Paths
+pub mod Reads
+pub mod Walks
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.fatfs.crate.proofs.Basics use at-drop, bytes_of-nil, bytes_of-snoc, cond-same, elem-at, lower-nil, first5-get, first5-length, lower-snoc, oem-get, oem-length
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, drop_next, take_next
+from std.List use append-nil, append_assoc
+from Rattle.fatfs.crate.proofs.Paths use find-nil, same-nil, upper-length, upper-nil, utf8-nil, utf8-snoc
+from native.List use drop-length, elements, lengths, take-length
+
+pub ruleset default_tactic = (auto, utf8-nil, utf8-snoc, upper-nil, upper-length, same-nil, find-nil, bytes_of-nil, bytes_of-snoc, lower-nil, cond-same, append-nil, append_assoc, elem-at, at-drop, at_take, lower-snoc, oem-length, first5-length, oem-get, first5-get, take_next, drop_next, lengths, elements, drop-length, take-length)

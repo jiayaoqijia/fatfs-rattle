@@ -1,0 +1,18 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `Boot` says what a boot sector says about its volume, `Table` what the chains of clusters are, `Entries` what the
+-- bytes of a directory hold, `Tree` what is on a volume and what makes a volume good,
+-- and `Read` what each reading function answers. `Lemmas` has what follows for callers.
+
+pub mod Boot
+pub mod Lemmas
+pub mod Entries
+pub mod Read
+pub mod Table
+pub mod Tree
+pub from Boot use *
+pub from Entries use *
+pub from Read use *
+pub from Table use *
+pub from Tree use *

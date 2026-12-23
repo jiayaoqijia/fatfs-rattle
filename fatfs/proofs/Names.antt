@@ -1,0 +1,530 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Names ⦃this_target : ThisTarget⦄ where
+
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The loops that read names: each step reads one more element of a list.
+
+from Prim.Native.Nat use suc, zero
+from native.Nat use min-eq_left
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, true, cond, drop, eqb, leb, length, ltb, not, refl, take, ℕ, ◌%◌, ◌&&◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, drop_next
+from Rattle.fatfs.crate.needs use
+    dir-trimmed-loop-i-preserved-goal, dir-trimmed-returns-goal, dir-unpadded-loop-i-preserved-goal,
+    dir-unpadded-returns-goal, dir-zeros-loop-i-preserved-goal, read-zero_bytes-loop-i-preserved-goal, dir-utf8-returns-goal,
+    dir-same_upper-returns-then-len-len-goal, dir-same_upper-returns-then-up-up-goal, dir-same_upper-loop-i-preserved-goal,
+    dir-same_upper-returns-goal, dir-find-returns-then-matches-goal, dir-find-loop-i-preserved-goal,
+    read-parts-loop-i-preserved-goal, read-parts-loop-i-preserved-2-goal, read-parts-loop-i-preserved-3-goal,
+    read-parts-returns-then-len-eq0-goal, read-parts-returns-goal, dir-checksum-loop-i-preserved-goal,
+    dir-checksum-returns-goal, dir-oem_first5-loop-i-preserved-goal,
+    dir-short_name-returns-goal, dir-put_units-loop-m-init-goal,
+    dir-utf16-loop-fuel-preserved-goal, dir-utf16-returns-goal, dir-entries-returns-then-stop-goal,
+    dir-entries-loop-fuel-preserved-goal, dir-entries-loop-fuel-preserved-2-goal, dir-entries-loop-fuel-preserved-3-goal,
+    dir-entries-returns-goal
+from Rattle.fatfs.specs.Boot use at
+from Rattle.fatfs.crate.proofs.Paths use len-zero, parts-byte, parts-cut, parts-end, parts-end-empty, parts-skip, drop-past, find-hit, find-skip, same-len, same-nil, same-step-false, same-step-true, upper-length, upper-nil
+from Rattle.fatfs.specs.Read use parts, parts_from, brief, find, matches, same_bytes
+from Rattle.fatfs.specs.Tree use is_dot, upper
+from Rattle.fatfs.crate.proofs.Basics use at-drop, elem-at, first5-get, first5-length, oem-get, oem-length
+from Rattle.fatfs.crate.proofs.Paths use upc
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.fatfs.specs.Read use utf8
+from Rattle.fatfs.specs.Entries use Entry, Run, add_part, entries, entry_at, is_label, is_long, no_run, scan, decode_at, utf16, utf16_from, units, first5, keep_upto, lower, oem, short_of, sum_from, trim
+from std.List use append-nil, append_assoc
+from native.List use drop-drop, drop-take, take-take, get_elem?, get_elem?-eq-get_or, get_or, lengths, replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub keep-step : (p : ℕ → Bool) (l : List ℕ) (i last v : ℕ) → get_elem? l i ≡ Some v
+  → keep_upto p (drop i l) i last ≡ keep_upto p (drop (i + 1) l) (i + 1) (cond (p v) last (i + 1))
+keep-step p l i last v f =
+  let e : suc i ≡ i + 1 = omega in
+  ap (λ t. keep_upto p t i last) (drop_next l i f)
+    ∙ unfold keep_upto in ap (λ k. keep_upto p (drop (i + 1) l) k (cond (p v) last k)) e
+
+pub keep-end : (p : ℕ → Bool) (l : List ℕ) (i last : ℕ) → length l ≤ i → keep_upto p (drop i l) i last ≡ last
+unfolding keep_upto
+keep-end p l i last h = ap (λ t. keep_upto p t i last) (drop-past l i h)
+
+pub rep-snoc : (n : ℕ) → replicate {A = ℕ} n 0 ++ (0 ∷ []) ≡ replicate (suc n) 0
+unfolding replicate
+rep-snoc zero = refl
+rep-snoc (suc n) = ap (λ t. 0 ∷ t) (rep-snoc n)
+
+pub dir-trimmed-loop-i-preserved {𝓁} : dir-trimmed-loop-i-preserved-goal {𝓁}
+dir-trimmed-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let b : List ℕ = known.args.b.now in
+  let from : ℕ = known.args.from in
+  let n : ℕ = known.args.n in
+  let i : ℕ = known.loop-i.i in
+  let v : ℕ = known.element-b.value in
+  let l : List ℕ = take n (drop from b) in
+  let f : get_elem? l i ≡ Some v = at_take (drop from b) n i known.loop-i-test.is ∙ at-drop b from i ∙ known.element-b.is in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let el : known.pick_at-last.result ≡ cond (eqb v 32) known.loop-i.last (i + 1) = known.pick_at-last.ensures.value in
+  let g : keep_upto (λ c. eqb c 32) (drop known.i.result l) known.i.result known.pick_at-last.result
+      ≡ keep_upto (λ c. eqb c 32) l 0 0 =
+    rw (ei, el) (sym (keep-step (λ c. eqb c 32) l i known.loop-i.last v f) ∙ I.2) in
+  (omega (known.loop-i-test.is, ei), grind (el, ei, I.1), g)
+
+pub dir-trimmed-returns {𝓁} : dir-trimmed-returns-goal {𝓁}
+dir-trimmed-returns known =
+  let I = known.loop-i.invariant in
+  let l : List ℕ = take known.args.n (drop known.args.from known.args.b.now) in
+  let h : length l ≤ known.loop-i.i = grind (lengths, known.requires, known.loop-i-test.is) in
+  sym (keep-end (λ c. eqb c 32) l known.loop-i.i known.loop-i.last h) ∙ I.2
+
+pub dir-unpadded-loop-i-preserved {𝓁} : dir-unpadded-loop-i-preserved-goal {𝓁}
+dir-unpadded-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let l : List ℕ = known.args.buf.now in
+  let i : ℕ = known.loop-i.i in
+  let v : ℕ = known.element-buf.value in
+  let p : ℕ → Bool = λ c. eqb c 0 || eqb c 65535 in
+  let f : get_elem? l i ≡ Some v = known.element-buf.is in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let el : known.pick_at-last.result ≡ cond (eqb v 0 || eqb v 65535) known.loop-i.last (i + 1) =
+    known.pick_at-last.ensures.value ∙ ap (λ c. cond c known.loop-i.last (i + 1)) known.is_pad.ensures.value in
+  let g : keep_upto p (drop known.i.result l) known.i.result known.pick_at-last.result ≡ keep_upto p l 0 0 =
+    rw (ei, el) (sym (keep-step p l i known.loop-i.last v f) ∙ I.2) in
+  (omega (known.loop-i-test.is, ei, known.len.ensures.value), grind (el, ei, I.1), g)
+
+pub dir-unpadded-returns {𝓁} : dir-unpadded-returns-goal {𝓁}
+dir-unpadded-returns known =
+  let I = known.loop-i.invariant in
+  let l : List ℕ = known.args.buf.now in
+  let h : length l ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+  sym (keep-end (λ c. eqb c 0 || eqb c 65535) l known.loop-i.i known.loop-i.last h) ∙ I.2
+
+pub dir-zeros-loop-i-preserved {𝓁} : dir-zeros-loop-i-preserved-goal {𝓁}
+dir-zeros-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let ei : known.i.result ≡ known.loop-i.i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, ei)
+  , known.push.ensures.value ∙ ap (λ x. x ++ (0 ∷ [])) I.1 ∙ rep-snoc known.loop-i.i
+      ∙ ap (λ k. replicate k 0) (omega ei) )
+
+pub sum-step : (l : List ℕ) (i s v : ℕ) → get_elem? l i ≡ Some v
+  → sum_from (drop i l) s ≡ sum_from (drop (i + 1) l) ((s % 2 * 128 + s / 2 + v) % 256)
+unfolding sum_from
+sum-step l i s v f = ap (λ t. sum_from t s) (drop_next l i f)
+
+pub sum-end : (l : List ℕ) (i s : ℕ) → length l ≤ i → sum_from (drop i l) s ≡ s
+unfolding sum_from
+sum-end l i s h = ap (λ t. sum_from t s) (drop-past l i h)
+
+pub dir-checksum-loop-i-preserved {𝓁} : dir-checksum-loop-i-preserved-goal {𝓁}
+dir-checksum-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let b : List ℕ = known.args.b.now in
+  let o : ℕ = known.args.o in
+  let i : ℕ = known.loop-i.i in
+  let v : ℕ = known.element-b.value in
+  let l : List ℕ = take 11 (drop o b) in
+  let f : get_elem? l i ≡ Some v = at_take (drop o b) 11 i known.loop-i-test.is ∙ at-drop b o i ∙ known.element-b.is in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let es : known.s.result ≡ (known.loop-i.s % 2 * 128 + known.loop-i.s / 2 + v) % 256 = known.s.is in
+  let g : sum_from (drop known.i.result l) known.s.result ≡ sum_from l 0 =
+    rw (ei, es) (sym (sum-step l i known.loop-i.s v f) ∙ I.2) in
+  (omega (known.loop-i-test.is, ei), grind (es), g)
+
+pub dir-checksum-returns {𝓁} : dir-checksum-returns-goal {𝓁}
+dir-checksum-returns known =
+  let I = known.loop-i.invariant in
+  let l : List ℕ = take 11 (drop known.args.o known.args.b.now) in
+  let h : length l ≤ known.loop-i.i = grind (lengths, known.loop-i-test.is) in
+  sym (sum-end l known.loop-i.i known.loop-i.s h) ∙ I.2
+
+pub dir-oem_first5-loop-i-preserved {𝓁} : dir-oem_first5-loop-i-preserved-goal {𝓁}
+dir-oem_first5-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let full : List ℕ = known.args.full.now in
+  let i : ℕ = known.loop-i.i in
+  let v : ℕ = known.element-full.value in
+  let m : List ℕ = oem (first5 full) in
+  let li : i < length full = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let lm : i < length m = omega (li, oem-length (first5 full), first5-length full) in
+  let ev : get_or full i 0 ≡ v = elem-at full i v known.element-full.is in
+  let ec : known.pick32-c.result ≡ cond (eqb i 0 && eqb v 5) 229 v =
+    known.pick32-c.ensures.value ∙ ap (λ c. cond c 229 v) known.is5.ensures.value in
+  let e1 : get_or (first5 full) i 0 ≡ known.pick32-c.result = first5-get full i ∙ rw ev (sym ec) in
+  let e2 : get_or m i 0 ≡ known.pick32.result =
+    oem-get (first5 full) i ∙ rw e1 (sym known.pick32.ensures.value) in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let g : known.borrow-push.new ≡ take known.i.result m =
+    known.push.ensures.value ∙ ap (λ x. x ++ (known.pick32.result ∷ [])) I.1
+      ∙ ap (λ y. take i m ++ (y ∷ [])) (sym e2) ∙ sym (take_next m i (get_elem?-eq-get_or m 0 lm))
+      ∙ ap (λ k. take k m) (sym ei) in
+  (omega (li, ei), g)
+
+-- The short name in the terms the code builds it from: the base and the extension without their spaces.
+pub short-of-parts : (raw base ext : List ℕ) (lb le : Bool) → trim (take 8 raw) ≡ base → trim (take 3 (drop 8 raw)) ≡ ext
+  → short_of raw lb le
+    ≡ oem (first5 (elim (cond le (lower ext) ext) [
+        [] ↦ cond lb (lower base) base | x ∷ xs ↦ cond lb (lower base) base ++ (46 ∷ (x ∷ xs)) ]))
+short-of-parts raw base ext lb le tb te = rw (tb, te) refl
+
+-- A part of a name without its spaces, as the code finds it: the first `k` bytes from `from`.
+pub trim-part : (b : List ℕ) (from n k : ℕ) → k ≡ keep_upto (λ c. eqb c 32) (take n (drop from b)) 0 0 → k ≤ n
+  → trim (take n (drop from b)) ≡ take k (drop from b)
+trim-part b from n k e h = rw (← e) (take-take k n (drop from b) ∙ ap (λ m. take m (drop from b)) (min-eq_left h))
+
+pub dir-short_name-returns {𝓁} : dir-short_name-returns-goal {𝓁}
+dir-short_name-returns known =
+  let b : List ℕ = known.args.b.now in
+  let o : ℕ = known.args.o in
+  let raw : List ℕ = take 11 (drop o b) in
+  let nb : ℕ = known.trimmed-nb.result in
+  let ne : ℕ = known.trimmed-ne.result in
+  let base : List ℕ = take nb (drop o b) in
+  let ext : List ℕ = take ne (drop (o + 8) b) in
+  let r8 : take 8 raw ≡ take 8 (drop o b) = take-take 8 11 (drop o b) in
+  let r3 : take 3 (drop 8 raw) ≡ take 3 (drop (o + 8) b) =
+    ap (λ l. take 3 l) (drop-take 8 11 (drop o b)) ∙ take-take 3 (11 - 8) (drop 8 (drop o b))
+      ∙ ap (λ l. take 3 l) (drop-drop 8 o b) in
+  let tb : trim (take 8 raw) ≡ base =
+    rw r8 (trim-part b o 8 nb known.trimmed-nb.ensures.value known.trimmed-nb.ensures.unnamed-2) in
+  let te : trim (take 3 (drop 8 raw)) ≡ ext =
+    rw r3 (trim-part b (o + 8) 3 ne known.trimmed-ne.ensures.value known.trimmed-ne.ensures.unnamed-2) in
+  let pp : known.borrow-put_part.new ≡ cond known.args.lb (lower base) base =
+    known.put_part.ensures.value ∙ ap (λ x. x ++ cond known.args.lb (lower base) base) known.new-full.ensures.value in
+  let pe : known.borrow-put_ext.new ≡ elim (cond known.args.le (lower ext) ext) [
+        [] ↦ cond known.args.lb (lower base) base | x ∷ xs ↦ cond known.args.lb (lower base) base ++ (46 ∷ (x ∷ xs)) ] =
+    subst (λ p. known.borrow-put_ext.new ≡ elim (cond known.args.le (lower ext) ext) [
+        [] ↦ p | x ∷ xs ↦ p ++ (46 ∷ (x ∷ xs)) ]) pp known.put_ext.ensures.value in
+  known.oem_first5.ensures.value ∙ ap (λ l. oem (first5 l)) (known.deref.ensures.value ∙ pe)
+    ∙ sym (short-of-parts raw base ext known.args.lb known.args.le tb te)
+
+pub take-all : (l : List ℕ) (n : ℕ) → length l ≤ n → take n l ≡ l
+take-all [] zero h = refl
+take-all [] (suc n) h = refl
+take-all (x ∷ xs) zero h = absurd (omega h)
+take-all (x ∷ xs) (suc n) h = ap (λ t. x ∷ t) (take-all xs n (omega h))
+
+pub dir-put_units-loop-m-init {𝓁} : dir-put_units-loop-m-init-goal {𝓁}
+dir-put_units-loop-m-init known =
+  let K = known.loop-k.invariant in
+  let buf : List ℕ = known.args.buf.now in
+  let a : ℕ = known.a.result in
+  let k : ℕ = known.loop-k.k in
+  let lk = K.3 in
+  let tk : take k buf ≡ take a buf =
+    elim known.not-then-k-a.branch [
+      inl way ↦ ap (λ n. take n buf) (omega (way.if-k-a.is, K.0))
+    | inr way ↦ take-all buf k (omega (K.1)) ∙ sym (take-all buf a (omega (way.if-k-a.is, way.if-k-len.is, lk, K.1))) ] in
+  let e14 : known.borrow-push-14.new ≡ known.loop-k.out ++ (known.le_at.result ∷ known.le_at-2.result ∷ known.le_at-3.result ∷ known.le_at-4.result ∷ known.le_at-5.result ∷ known.le_at-6.result ∷ known.le_at-7.result ∷ known.le_at-8.result ∷ known.le_at-9.result ∷ known.le_at-10.result ∷ known.le_at-11.result ∷ known.le_at-12.result ∷ known.le_at-13.result ∷ []) = simp (known.push-14.ensures.value, known.push-13.ensures.value, known.push-12.ensures.value, known.push-11.ensures.value, known.push-10.ensures.value, known.push-9.ensures.value, known.push-8.ensures.value, known.push-7.ensures.value, known.push-6.ensures.value, known.push-5.ensures.value, known.push-4.ensures.value, known.push-3.ensures.value, known.push-2.ensures.value, append_assoc) in
+  let eu : known.le_at.result ∷ known.le_at-2.result ∷ known.le_at-3.result ∷ known.le_at-4.result ∷ known.le_at-5.result ∷ known.le_at-6.result ∷ known.le_at-7.result ∷ known.le_at-8.result ∷ known.le_at-9.result ∷ known.le_at-10.result ∷ known.le_at-11.result ∷ known.le_at-12.result ∷ known.le_at-13.result ∷ [] ≡ units known.args.b.now known.args.o = rw (known.le_at.ensures.value, known.le_at-2.ensures.value, known.le_at-3.ensures.value, known.le_at-4.ensures.value, known.le_at-5.ensures.value, known.le_at-6.ensures.value, known.le_at-7.ensures.value, known.le_at-8.ensures.value, known.le_at-9.ensures.value, known.le_at-10.ensures.value, known.le_at-11.ensures.value, known.le_at-12.ensures.value, known.le_at-13.ensures.value) refl in
+  let z0 : known.s.result - known.s.result ≡ 0 = omega in
+  let z : take (known.s.result - known.s.result) (drop known.s.result buf) ≡ [] =
+    ap (λ n. take n (drop known.s.result buf)) z0 in
+  ( lk, omega, inr refl
+  , e14 ∙ ap (λ x. x ++ (known.le_at.result ∷ known.le_at-2.result ∷ known.le_at-3.result ∷ known.le_at-4.result ∷ known.le_at-5.result ∷ known.le_at-6.result ∷ known.le_at-7.result ∷ known.le_at-8.result ∷ known.le_at-9.result ∷ known.le_at-10.result ∷ known.le_at-11.result ∷ known.le_at-12.result ∷ known.le_at-13.result ∷ [])) (K.2 ∙ tk) ∙ ap (λ y. take a buf ++ y) eu
+      ∙ sym (ap (λ y. (take a buf ++ units known.args.b.now known.args.o) ++ y) z
+          ∙ append-nil (take a buf ++ units known.args.b.now known.args.o)) )
+
+pub utf16-step : (l : List ℕ) (i f : ℕ) → i < length l
+  → utf16_from l i (suc f) ≡ (decode_at l i).0 ∷ utf16_from l (i + (decode_at l i).1) f
+unfolding utf16_from
+utf16-step l i f h = let t : ltb i (length l) ≡ true = grind (h) in rw t refl
+
+pub utf16-end : (l : List ℕ) (i f : ℕ) → length l ≤ i → utf16_from l i f ≡ []
+unfolding utf16_from
+utf16-end l i zero h = refl
+utf16-end l i (suc f) h = let t : ltb i (length l) ≡ false = grind (h) in rw t refl
+
+pub utf16-zero : (l : List ℕ) (i : ℕ) → utf16_from l i zero ≡ []
+unfolding utf16_from
+utf16-zero l i = refl
+
+pub decode-width : (l : List ℕ) (i : ℕ) → i < length l → (1 ≤ (decode_at l i).1) × (i + (decode_at l i).1 ≤ length l)
+decode-width l i h = grind (h)
+
+pub dir-utf16-loop-fuel-preserved {𝓁} : dir-utf16-loop-fuel-preserved-goal {𝓁}
+dir-utf16-loop-fuel-preserved known =
+  let I = known.loop-fuel.invariant in
+  let t : List ℕ = take known.args.n known.args.us.now in
+  let i : ℕ = known.loop-fuel.i in
+  let lt : length t ≡ known.args.n = grind (lengths, known.requires) in
+  let li : i < length t = omega (lt, known.if-i-n.is) in
+  let d : ℕ × ℕ = decode_at t i in
+  let dw = decode-width t i li in
+  let ed : known.decode-c.result ≡ d = known.decode-c.ensures.value in
+  let e0 : known.decode-c.result.0 ≡ d.0 = ap (λ p. p.0) ed in
+  let e1 : known.decode-c.result.1 ≡ d.1 = ap (λ p. p.1) ed in
+  let ef : known.loop-fuel.fuel ≡ suc known.fuel.result = omega (known.fuel.is, known.if-fuel-gt0.is) in
+  let st : utf16_from t i known.loop-fuel.fuel ≡ d.0 ∷ utf16_from t (i + d.1) known.fuel.result =
+    ap (λ f. utf16_from t i f) ef ∙ utf16-step t i known.fuel.result li in
+  let ei : known.i.result ≡ i + d.1 = known.i.is ∙ ap (λ w. i + w) e1 in
+  let g : known.borrow-push.new ++ utf16_from t known.i.result known.fuel.result ≡ utf16 t =
+    rw (known.push.ensures.value, ei, e0, append_assoc) (ap (λ x. known.loop-fuel.out ++ x) (sym st) ∙ I.2) in
+  ( omega (ei, dw.1, lt)
+  , grind (lengths, known.push.ensures.value, I.1, ef)
+  , g )
+
+pub dir-utf16-returns {𝓁} : dir-utf16-returns-goal {𝓁}
+dir-utf16-returns known =
+  let I = known.loop-fuel.invariant in
+  let t : List ℕ = take known.args.n known.args.us.now in
+  let i : ℕ = known.loop-fuel.i in
+  let lt : length t ≡ known.args.n = grind (lengths, known.requires) in
+  let z : utf16_from t i known.loop-fuel.fuel ≡ [] =
+    elim known.not-then-fuel-gt0.branch [
+      inl way ↦ let e : known.loop-fuel.fuel ≡ 0 = omega (way.if-fuel-gt0.is) in rw e (utf16-zero t i)
+    | inr way ↦ utf16-end t i known.loop-fuel.fuel (omega (lt, way.if-i-n.is)) ] in
+  sym (append-nil known.loop-fuel.out) ∙ ap (λ x. known.loop-fuel.out ++ x) (sym z) ∙ I.2
+
+-- The steps of the scan of a directory.
+abbrev pub stops : List ℕ → ℕ → Bool
+stops bs i = ltb (length bs) (32 * i + 32) || eqb (at bs (32 * i)) 0
+
+abbrev pub skips : List ℕ → ℕ → Bool
+skips bs o = eqb (at bs o) 229 || (not (is_long (at bs (o + 11))) && is_label (at bs (o + 11)))
+
+pub scan-zero : (bs : List ℕ) (hi32 : Bool) (i j : ℕ) (r : Run) → scan bs hi32 i j r zero ≡ []
+unfolding scan
+scan-zero bs hi32 i j r = refl
+
+pub scan-stop : (bs : List ℕ) (hi32 : Bool) (i j : ℕ) (r : Run) (f : ℕ) → stops bs i ≡ true
+  → scan bs hi32 i j r (suc f) ≡ []
+unfolding scan
+scan-stop bs hi32 i j r f h = rw h refl
+
+pub scan-skip : (bs : List ℕ) (hi32 : Bool) (i j : ℕ) (r : Run) (f : ℕ) → stops bs i ≡ false → skips bs (32 * i) ≡ true
+  → scan bs hi32 i j r (suc f) ≡ scan bs hi32 (suc i) (suc i) no_run f
+unfolding scan
+scan-skip bs hi32 i j r f h1 h2 = rw (h1, h2) refl
+
+pub scan-long : (bs : List ℕ) (hi32 : Bool) (i j : ℕ) (r : Run) (f : ℕ) → stops bs i ≡ false → skips bs (32 * i) ≡ false
+  → is_long (at bs (32 * i + 11)) ≡ true → scan bs hi32 i j r (suc f) ≡ scan bs hi32 (suc i) j (add_part r bs (32 * i)) f
+unfolding scan
+scan-long bs hi32 i j r f h1 h2 h3 = rw (h1, h2, h3) refl
+
+pub scan-entry : (bs : List ℕ) (hi32 : Bool) (i j : ℕ) (r : Run) (f : ℕ) → stops bs i ≡ false → skips bs (32 * i) ≡ false
+  → is_long (at bs (32 * i + 11)) ≡ false
+  → scan bs hi32 i j r (suc f) ≡ entry_at bs i hi32 j r ∷ scan bs hi32 (suc i) (suc i) no_run f
+unfolding scan
+scan-entry bs hi32 i j r f h1 h2 h3 = rw (h1, h2, h3) refl
+
+pub dir-entries-returns-then-stop {𝓁} : dir-entries-returns-then-stop-goal {𝓁}
+dir-entries-returns-then-stop known =
+  let I = known.loop-fuel.invariant in
+  let ef : known.loop-fuel.fuel ≡ suc known.fuel-2.result = omega (known.fuel-2.is, known.loop-fuel-test.is) in
+  let hs : stops known.args.b.now known.loop-fuel.i ≡ true = sym known.stop.ensures.value ∙ known.if-stop.is in
+  let z : scan known.args.b.now known.args.hi32 known.loop-fuel.i known.loop-fuel.j known.loop-fuel.r known.loop-fuel.fuel ≡ [] =
+    rw ef (scan-stop known.args.b.now known.args.hi32 known.loop-fuel.i known.loop-fuel.j known.loop-fuel.r known.fuel-2.result hs) in
+  sym (append-nil known.loop-fuel.out) ∙ ap (λ x. known.loop-fuel.out ++ x) (sym z) ∙ I.4
+
+pub dir-entries-loop-fuel-preserved {𝓁} : dir-entries-loop-fuel-preserved-goal {𝓁}
+dir-entries-loop-fuel-preserved known =
+  let I = known.loop-fuel.invariant in
+  let b : List ℕ = known.args.b.now in
+  let hi32 : Bool = known.args.hi32 in
+  let i : ℕ = known.loop-fuel.i in
+  let f : ℕ = known.fuel-2.result in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega (known.fuel-2.is, known.loop-fuel-test.is) in
+  let hs : stops b i ≡ false = sym known.stop.ensures.value ∙ known.if-stop.is in
+  let hk : skips b (32 * i) ≡ true =
+    subst (λ o. skips b o ≡ true) known.o.is (sym known.skip.ensures.value ∙ known.if-skip.is) in
+  let ei : known.i.result ≡ suc i = omega known.i.is in
+  let er : known.none-r-then-skip.result ≡ no_run = known.none-r-then-skip.ensures.value in
+  let st : scan b hi32 i known.loop-fuel.j known.loop-fuel.r known.loop-fuel.fuel ≡ scan b hi32 (suc i) (suc i) no_run f =
+    rw ef (scan-skip b hi32 i known.loop-fuel.j known.loop-fuel.r f hs hk) in
+  let g : known.loop-fuel.out ++ scan b hi32 known.i.result known.i.result known.none-r-then-skip.result f ≡ entries b hi32 =
+    rw (ei, er) (ap (λ x. known.loop-fuel.out ++ x) (sym st) ∙ I.4) in
+  ( omega (I.0, ei, ef), omega, rw er omega, omega (I.3, ei), g )
+
+pub dir-entries-loop-fuel-preserved-2 {𝓁} : dir-entries-loop-fuel-preserved-2-goal {𝓁}
+dir-entries-loop-fuel-preserved-2 known =
+  let I = known.loop-fuel.invariant in
+  let b : List ℕ = known.args.b.now in
+  let hi32 : Bool = known.args.hi32 in
+  let i : ℕ = known.loop-fuel.i in
+  let f : ℕ = known.fuel-2.result in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega (known.fuel-2.is, known.loop-fuel-test.is) in
+  let hs : stops b i ≡ false = sym known.stop.ensures.value ∙ known.if-stop.is in
+  let hk : skips b (32 * i) ≡ false =
+    subst (λ o. skips b o ≡ false) known.o.is (sym known.skip.ensures.value ∙ known.if-skip.is) in
+  let ea : at b (32 * i + 11) ≡ known.element-b.value =
+    subst (λ o. at b (o + 11) ≡ known.element-b.value) known.o.is (elem-at b (known.o.result + 11) known.element-b.value known.element-b.is) in
+  let hl : is_long (at b (32 * i + 11)) ≡ true = rw ea (sym known.is_long.ensures.value ∙ known.if-is_long.is) in
+  let ei : known.i.result ≡ suc i = omega known.i.is in
+  let er : known.add_part-r.result ≡ add_part known.loop-fuel.r b (32 * i) =
+    known.add_part-r.ensures.value ∙ ap (λ o. add_part known.loop-fuel.r b o) known.o.is in
+  let st : scan b hi32 i known.loop-fuel.j known.loop-fuel.r known.loop-fuel.fuel
+      ≡ scan b hi32 (suc i) known.loop-fuel.j (add_part known.loop-fuel.r b (32 * i)) f =
+    rw ef (scan-long b hi32 i known.loop-fuel.j known.loop-fuel.r f hs hk hl) in
+  let g : known.loop-fuel.out ++ scan b hi32 known.i.result known.loop-fuel.j known.add_part-r.result f ≡ entries b hi32 =
+    rw (ei, er) (ap (λ x. known.loop-fuel.out ++ x) (sym st) ∙ I.4) in
+  ( omega (I.0, ei, ef), omega (I.1, ei), known.add_part-r.ensures.unnamed-2, omega (I.3, ei), g )
+
+pub dir-entries-loop-fuel-preserved-3 {𝓁} : dir-entries-loop-fuel-preserved-3-goal {𝓁}
+dir-entries-loop-fuel-preserved-3 known =
+  let I = known.loop-fuel.invariant in
+  let b : List ℕ = known.args.b.now in
+  let hi32 : Bool = known.args.hi32 in
+  let i : ℕ = known.loop-fuel.i in
+  let j : ℕ = known.loop-fuel.j in
+  let r : Run = known.loop-fuel.r in
+  let f : ℕ = known.fuel-2.result in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega (known.fuel-2.is, known.loop-fuel-test.is) in
+  let hs : stops b i ≡ false = sym known.stop.ensures.value ∙ known.if-stop.is in
+  let hk : skips b (32 * i) ≡ false =
+    subst (λ o. skips b o ≡ false) known.o.is (sym known.skip.ensures.value ∙ known.if-skip.is) in
+  let ea : at b (32 * i + 11) ≡ known.element-b.value =
+    subst (λ o. at b (o + 11) ≡ known.element-b.value) known.o.is (elem-at b (known.o.result + 11) known.element-b.value known.element-b.is) in
+  let hl : is_long (at b (32 * i + 11)) ≡ false = rw ea (sym known.is_long.ensures.value ∙ known.if-is_long.is) in
+  let ei : known.i.result ≡ suc i = omega known.i.is in
+  let er : known.none-r-2.result ≡ no_run = known.none-r-2.ensures.value in
+  let ee : known.entry_at.result ≡ entry_at b i hi32 j r = known.entry_at.ensures.value in
+  let st : scan b hi32 i j r known.loop-fuel.fuel ≡ entry_at b i hi32 j r ∷ scan b hi32 (suc i) (suc i) no_run f =
+    rw ef (scan-entry b hi32 i j r f hs hk hl) in
+  let g : known.borrow-push.new ++ scan b hi32 known.i.result known.i.result known.none-r-2.result f ≡ entries b hi32 =
+    rw (known.push.ensures.value, ei, er, ee, append_assoc) (ap (λ x. known.loop-fuel.out ++ x) (sym st) ∙ I.4) in
+  ( omega (I.0, ei, ef), omega, rw er omega, grind (lengths, known.push.ensures.value, I.3, ei), g )
+
+pub dir-entries-returns {𝓁} : dir-entries-returns-goal {𝓁}
+dir-entries-returns known =
+  let I = known.loop-fuel.invariant in
+  let e : known.loop-fuel.fuel ≡ 0 = omega known.loop-fuel-test.is in
+  let z : scan known.args.b.now known.args.hi32 known.loop-fuel.i known.loop-fuel.j known.loop-fuel.r known.loop-fuel.fuel ≡ [] =
+    rw e (scan-zero known.args.b.now known.args.hi32 known.loop-fuel.i known.loop-fuel.j known.loop-fuel.r) in
+  sym (append-nil known.loop-fuel.out) ∙ ap (λ x. known.loop-fuel.out ++ x) (sym z) ∙ I.4
+
+pub read-zero_bytes-loop-i-preserved {𝓁} : read-zero_bytes-loop-i-preserved-goal {𝓁}
+read-zero_bytes-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let ei : known.i.result ≡ known.loop-i.i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, ei)
+  , known.push.ensures.value ∙ ap (λ x. x ++ (0 ∷ [])) I.1 ∙ rep-snoc known.loop-i.i
+      ∙ ap (λ k. replicate k 0) (omega ei) )
+
+pub dir-utf8-returns {𝓁} : dir-utf8-returns-goal {𝓁}
+dir-utf8-returns known =
+  let I = known.loop-i.invariant in
+  let h : length known.args.name.now ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+  I.1 ∙ ap (λ l. utf8 l) (take-all known.args.name.now known.loop-i.i h)
+
+pub dir-same_upper-returns-then-len-len {𝓁} : dir-same_upper-returns-then-len-len-goal {𝓁}
+dir-same_upper-returns-then-len-len known =
+  let a : List ℕ = known.args.a.now in
+  let b : List ℕ = known.args.b.now in
+  sym (same-len (upper a) (upper b) (λ e. known.if-len-len.is
+    (known.len.ensures.value ∙ sym (upper-length a) ∙ e ∙ upper-length b ∙ sym known.len-2.ensures.value)))
+
+pub dir-same_upper-returns-then-up-up {𝓁} : dir-same_upper-returns-then-up-up-goal {𝓁}
+dir-same_upper-returns-then-up-up known =
+  let I = known.loop-i.invariant in
+  let x : ℕ = known.element-a.value in
+  let y : ℕ = known.element-b.value in
+  let ne : eqb (upc x) (upc y) ≡ false = grind (known.up.ensures.value, known.up-2.ensures.value, known.if-up-up.is) in
+  sym (I.2 ∙ same-step-false known.args.a.now known.args.b.now known.loop-i.i x y known.element-a.is known.element-b.is ne)
+
+pub dir-same_upper-loop-i-preserved {𝓁} : dir-same_upper-loop-i-preserved-goal {𝓁}
+dir-same_upper-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let a : List ℕ = known.args.a.now in
+  let b : List ℕ = known.args.b.now in
+  let i : ℕ = known.loop-i.i in
+  let x : ℕ = known.element-a.value in
+  let y : ℕ = known.element-b.value in
+  let eq : eqb (upc x) (upc y) ≡ true = grind (known.up.ensures.value, known.up-2.ensures.value, known.if-up-up.is) in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, known.len-3.ensures.value, ei), I.1
+  , I.2 ∙ same-step-true a b i x y known.element-a.is known.element-b.is eq
+      ∙ ap (λ k. same_bytes (upper (drop k a)) (upper (drop k b))) (sym ei) )
+
+pub dir-same_upper-returns {𝓁} : dir-same_upper-returns-goal {𝓁}
+dir-same_upper-returns known =
+  let I = known.loop-i.invariant in
+  let a : List ℕ = known.args.a.now in
+  let b : List ℕ = known.args.b.now in
+  let i : ℕ = known.loop-i.i in
+  let ha : length a ≤ i = omega (known.loop-i-test.is, known.len-3.ensures.value) in
+  let hb : length b ≤ i = omega (ha, I.1) in
+  sym (I.2 ∙ rw (drop-past a i ha, drop-past b i hb, upper-nil) same-nil)
+
+pub dir-find-loop-i-preserved {𝓁} : dir-find-loop-i-preserved-goal {𝓁}
+dir-find-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let i : ℕ = known.loop-i.i in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ false =
+    elim known.not-then-not-is_dot.branch [
+      inl way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is) refl
+    | inr way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is, ← way.matches.ensures.value, way.if-matches.is) refl ] in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei)
+  , I.1 ∙ find-skip es part i e known.element-es.is c ∙ ap (λ k. find (drop k es) part) (sym ei) )
+
+pub dir-find-returns-then-matches {𝓁} : dir-find-returns-then-matches-goal {𝓁}
+dir-find-returns-then-matches known =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ true =
+    rw (← known.is_dot.ensures.value, known.if-not-is_dot.is, ← known.matches.ensures.value, known.if-matches.is) refl in
+  let g = ap brief (I.1 ∙ find-hit es part known.loop-i.i e known.element-es.is c) in
+  let a1 = ap (λ x. x.attrs) known.fields_of-es.is in
+  let a2 = ap (λ x. x.first) known.fields_of-es-2.is in
+  let a3 = ap (λ x. x.size) known.fields_of-es-3.is in
+  sym (g ∙ rw (a1, a2, a3) refl)
+
+pub read-parts-loop-i-preserved {𝓁} : read-parts-loop-i-preserved-goal {𝓁}
+read-parts-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let p : List ℕ = known.args.p.now in
+  let i : ℕ = known.loop-i.i in
+  let c : ℕ = known.element-p.value in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let st = parts-byte p known.loop-i.cur i c known.element-p.is known.if-c-ne47.is in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei), omega (I.1, ei)
+  , grind (lengths, known.push.ensures.value, I.2, ei)
+  , rw (known.push.ensures.value, ei) (ap (λ x. known.loop-i.out ++ x) (sym st) ∙ I.3) )
+
+pub read-parts-loop-i-preserved-2 {𝓁} : read-parts-loop-i-preserved-2-goal {𝓁}
+read-parts-loop-i-preserved-2 known =
+  let I = known.loop-i.invariant in
+  let p : List ℕ = known.args.p.now in
+  let i : ℕ = known.loop-i.i in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let z : length known.loop-i.cur ≡ 0 = sym known.len-2.ensures.value ∙ known.if-len-eq0.is in
+  let st = parts-skip p known.loop-i.cur i known.element-p.value known.element-p.is known.if-c-ne47.is z in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei), omega (I.1, ei), omega (I.2, ei)
+  , rw (ei, len-zero known.loop-i.cur z) (ap (λ x. known.loop-i.out ++ x) (sym st) ∙ I.3) )
+
+pub read-parts-loop-i-preserved-3 {𝓁} : read-parts-loop-i-preserved-3-goal {𝓁}
+read-parts-loop-i-preserved-3 known =
+  let I = known.loop-i.invariant in
+  let p : List ℕ = known.args.p.now in
+  let i : ℕ = known.loop-i.i in
+  let cur : List ℕ = known.loop-i.cur in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let z : length cur ≢ 0 = λ e. known.if-len-eq0.is (known.len-2.ensures.value ∙ e) in
+  let st = parts-cut p cur i known.element-p.value known.element-p.is known.if-c-ne47.is z in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei), grind (lengths, known.push-2.ensures.value, I.1, I.2, ei, z)
+  , rw known.new-cur-2.ensures.value omega
+  , rw (known.push-2.ensures.value, known.new-cur-2.ensures.value, ei, append_assoc)
+      (ap (λ x. known.loop-i.out ++ x) (sym st) ∙ I.3) )
+
+pub read-parts-returns-then-len-eq0 {𝓁} : read-parts-returns-then-len-eq0-goal {𝓁}
+read-parts-returns-then-len-eq0 known =
+  let I = known.loop-i.invariant in
+  let p : List ℕ = known.args.p.now in
+  let z : length known.loop-i.cur ≡ 0 = sym known.len-3.ensures.value ∙ known.if-len-eq0-2.is in
+  let h : length p ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+  sym (append-nil known.loop-i.out) ∙ ap (λ x. known.loop-i.out ++ x) (sym (parts-end-empty p known.loop-i.cur known.loop-i.i h z)) ∙ I.3
+
+pub read-parts-returns {𝓁} : read-parts-returns-goal {𝓁}
+read-parts-returns known =
+  let I = known.loop-i.invariant in
+  let p : List ℕ = known.args.p.now in
+  let z : length known.loop-i.cur ≢ 0 = λ e. known.if-len-eq0-2.is (known.len-3.ensures.value ∙ e) in
+  let h : length p ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+  known.push-3.ensures.value ∙ ap (λ x. known.loop-i.out ++ x) (sym (parts-end p known.loop-i.cur known.loop-i.i h z)) ∙ I.3

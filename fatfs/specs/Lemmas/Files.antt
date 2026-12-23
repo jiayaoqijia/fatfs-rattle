@@ -1,0 +1,233 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Reading a file gives the tree's bytes. A file at its start keeps no cluster, so it may be read on any volume; and on
+-- a volume whose boot sector is sane, a read at any position of a file that the tree holds gives the bytes of the
+-- tree's content there, as many as `read_file` says.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, not, refl, take, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane
+from Rattle.fatfs.specs.Entries use Entry
+from Rattle.fatfs.specs.Read use Tracks, along, cluster_at, min3, read_file, start
+from Rattle.fatfs.specs.Table use bytes_of, cluster_bytes, clusters, in_volume, step
+from Rattle.fatfs.specs.Tree use file_bytes, needed
+from Rattle.fatfs.types use Chain, Error, Short
+from native.List use
+    drop-append_of_le, drop-drop, drop-eq-get_or-cons, drop-length, drop-take, get_or, lengths, take-append_of_le, take-take
+from native.Nat use add-mul, div-add-mod, div-mul-le_self, le-div_iff_mul-le, mod-lt, mul-le-mul, mul-le-mul_right
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub start-tracks : (bs : List ℕ) (g : Geometry) (first size : ℕ) → Tracks bs g (start first size)
+start-tracks bs g first size = inl refl
+
+-- ---- The first clusters of a chain, and the cluster at each index
+
+pub clusters-one : (bs : List ℕ) (g : Geometry) (f : ℕ) → clusters bs g f 1 ≡ Ok (f ∷ [])
+unfolding clusters
+clusters-one bs g f = refl
+
+pub clusters-err : (bs : List ℕ) (g : Geometry) (f m : ℕ) (e : Error) → step bs g f ≡ Err e
+  → clusters bs g f (suc (suc m)) ≡ Err e
+unfolding clusters
+clusters-err bs g f m e q = let z : eqb (suc m) 0 ≡ false = grind in rw (q, z) refl
+
+pub clusters-none : (bs : List ℕ) (g : Geometry) (f m : ℕ) → step bs g f ≡ Ok none
+  → clusters bs g f (suc (suc m)) ≡ Err (Short f)
+unfolding clusters
+clusters-none bs g f m q = let z : eqb (suc m) 0 ≡ false = grind in rw (q, z) refl
+
+-- A list put after `f`, once the result is a list.
+abbrev pub after_f : ℕ → Result (List ℕ) Error → Result (List ℕ) Error
+after_f f r = elim r [ Err e ↦ Err e | Ok rest ↦ Ok (f ∷ rest) ]
+
+pub clusters-some : (bs : List ℕ) (g : Geometry) (f m x : ℕ) → step bs g f ≡ Ok (some x)
+  → clusters bs g f (suc (suc m)) ≡ after_f f (clusters bs g x (suc m))
+unfolding clusters
+clusters-some bs g f m x q = let z : eqb (suc m) 0 ≡ false = grind in rw (q, z) refl
+
+pub after-ok : (f : ℕ) (r : Result (List ℕ) Error) (cs : List ℕ) → after_f f r ≡ Ok cs
+  → (rest : List ℕ) × (r ≡ Ok rest) × (cs ≡ f ∷ rest)
+after-ok f (Err e) cs h = absurd (cc h)
+after-ok f (Ok rest) cs h = (rest, refl, cc (sym h))
+
+pub along-zero : (bs : List ℕ) (g : Geometry) (f : ℕ) → along bs g f 0 ≡ Ok f
+unfolding along
+along-zero bs g f = refl
+
+pub along-some : (bs : List ℕ) (g : Geometry) (f j x : ℕ) → step bs g f ≡ Ok (some x)
+  → along bs g f (suc j) ≡ along bs g x j
+unfolding along
+along-some bs g f j x q = rw q refl
+
+-- The first `m` clusters of a chain are `m` long, and the one at each index is the one `along` reaches.
+abbrev pub Reached : List ℕ → Geometry → ℕ → ℕ → List ℕ → Type 0
+Reached bs g f m cs = (length cs ≡ m) × ((j : ℕ) → j < m → along bs g f j ≡ Ok (get_or cs j 0))
+
+pub reached-cons : (bs : List ℕ) (g : Geometry) (f x m : ℕ) (rest : List ℕ) → step bs g f ≡ Ok (some x)
+  → Reached bs g x m rest → Reached bs g f (suc m) (f ∷ rest)
+reached-cons bs g f x m rest q r = (ap suc r.0, go)
+  where
+    go : (j : ℕ) → j < suc m → along bs g f j ≡ Ok (get_or (f ∷ rest) j 0)
+    go zero lt = along-zero bs g f
+    go (suc j) lt = along-some bs g f j x q ∙ r.1 j (omega lt)
+
+pub clusters-reached : (bs : List ℕ) (g : Geometry) (m f : ℕ) (cs : List ℕ) → clusters bs g f (suc m) ≡ Ok cs
+  → Reached bs g f (suc m) cs
+clusters-reached bs g zero f cs h =
+  let e : cs ≡ f ∷ [] = cc (sym h ∙ clusters-one bs g f) in
+  rw e (refl, λ j lt. let z : j ≡ 0 = omega lt in rw z (along-zero bs g f))
+clusters-reached bs g (suc m) f cs h = go (λ x cs2 h2. clusters-reached bs g m x cs2 h2) (step bs g f) refl
+  where
+    go : ((x : ℕ) (cs2 : List ℕ) → clusters bs g x (suc m) ≡ Ok cs2 → Reached bs g x (suc m) cs2)
+      → (r : Result (Option ℕ) Error) → step bs g f ≡ r → Reached bs g f (suc (suc m)) cs
+    go ih (Err e) q = absurd (cc (sym h ∙ clusters-err bs g f m e q))
+    go ih (Ok none) q = absurd (cc (sym h ∙ clusters-none bs g f m q))
+    go ih (Ok (some x)) q =
+      let inv = after-ok f (clusters bs g x (suc m)) cs (sym (clusters-some bs g f m x q) ∙ h) in
+      rw inv.2 (reached-cons bs g f x (suc m) inv.0 q (ih x inv.0 inv.1))
+
+pub clusters-reached-pos : (bs : List ℕ) (g : Geometry) (m f : ℕ) (cs : List ℕ) → 1 ≤ m → clusters bs g f m ≡ Ok cs
+  → Reached bs g f m cs
+clusters-reached-pos bs g zero f cs p h = absurd (omega p)
+clusters-reached-pos bs g (suc m) f cs p h = clusters-reached bs g m f cs h
+
+-- ---- Bytes of clusters, one after another
+
+-- A cluster of the volume lies in the device.
+pub fits : (g : Geometry) (size n : ℕ) → Sane g size → 2 ≤ n → n < g.clusters + 2
+  → g.data_at + (n - 2) * g.cluster + g.cluster ≤ size
+fits g size n s h1 h2 =
+  let a : (n - 2) * g.cluster + g.cluster ≤ g.clusters * g.cluster =
+    let m : (n - 2 + 1) * g.cluster ≤ g.clusters * g.cluster = mul-le-mul_right g.cluster (omega h2) in
+    omega (m, add-mul (n - 2) 1 g.cluster) in
+  omega (a, s.15, s.14)
+
+pub cluster-length : (bs : List ℕ) (g : Geometry) (n : ℕ) → Sane g (length bs) → in_volume g n ≡ true
+  → length (cluster_bytes bs g n) ≡ g.cluster
+cluster-length bs g n s v =
+  let b : (2 ≤ n) × (n < g.clusters + 2) = grind (v) in
+  let f = fits g (length bs) n s b.0 b.1 in
+  grind (lengths, f)
+
+-- With clusters of `c` bytes each, the bytes from cluster `j` on are those from byte `j * c`.
+pub drop-clusters : (bs : List ℕ) (g : Geometry) (j : ℕ) (cs : List ℕ)
+  → ((i : ℕ) → i < j → length (cluster_bytes bs g (get_or cs i 0)) ≡ g.cluster) → j ≤ length cs
+  → drop (j * g.cluster) (bytes_of bs g cs) ≡ bytes_of bs g (drop j cs)
+unfolding bytes_of
+drop-clusters bs g zero cs l h = let z : 0 * g.cluster ≡ 0 = omega in rw z refl
+drop-clusters bs g (suc j) [] l h = absurd (omega h)
+drop-clusters bs g (suc j) (c ∷ cs) l h =
+  let lc : length (cluster_bytes bs g c) ≡ g.cluster = l 0 omega in
+  let ih = drop-clusters bs g j cs (λ i lt. l (suc i) (omega lt)) (omega h) in
+  let e : suc j * g.cluster ≡ g.cluster + j * g.cluster = omega in
+  let dz : drop g.cluster (cluster_bytes bs g c) ≡ [] =
+    subst (λ k. drop k (cluster_bytes bs g c) ≡ []) lc (drop-length (cluster_bytes bs g c)) in
+  ap (λ k. drop k (cluster_bytes bs g c ++ bytes_of bs g cs)) e
+    ∙ sym (drop-drop (j * g.cluster) g.cluster (cluster_bytes bs g c ++ bytes_of bs g cs))
+    ∙ ap (drop (j * g.cluster)) (drop-append_of_le g.cluster (cluster_bytes bs g c) (bytes_of bs g cs) (omega lc)
+        ∙ ap (λ x. x ++ bytes_of bs g cs) dz)
+    ∙ ih
+
+pub bytes-at : (bs : List ℕ) (g : Geometry) (j : ℕ) (cs : List ℕ) → j < length cs
+  → bytes_of bs g (drop j cs) ≡ cluster_bytes bs g (get_or cs j 0) ++ bytes_of bs g (drop (suc j) cs)
+unfolding bytes_of
+bytes-at bs g j cs lt = rw (drop-eq-get_or-cons cs j 0 lt) refl
+
+-- ---- Reading a file of the tree
+
+-- A cluster that `along` reaches from one in the volume is in the volume.
+pub along-in : (bs : List ℕ) (g : Geometry) (n a c : ℕ) → in_volume g n ≡ true → along bs g n a ≡ Ok c
+  → in_volume g c ≡ true
+unfolding along
+along-in bs g n zero c v h = let e : n ≡ c = cc h in subst (λ x. in_volume g x ≡ true) e v
+along-in bs g n (suc a) c v h = go (λ m v2 h2. along-in bs g m a c v2 h2) (step bs g n) refl
+  where
+    go : ((m : ℕ) → in_volume g m ≡ true → along bs g m a ≡ Ok c → in_volume g c ≡ true)
+      → (r : Result (Option ℕ) Error) → step bs g n ≡ r → in_volume g c ≡ true
+    go ih (Err e) q = let t : along bs g n (suc a) ≡ Err e = rw q refl in absurd (cc (sym h ∙ t))
+    go ih (Ok none) q = let t : along bs g n (suc a) ≡ Err (Short n) = rw q refl in absurd (cc (sym h ∙ t))
+    go ih (Ok (some m)) q =
+      let t : along bs g m a ≡ along bs g n (suc a) = rw q refl in ih m (grind (q)) (t ∙ h)
+
+-- The `k` bytes at `pos` of the first `size` bytes of the clusters, when they lie in one cluster.
+pub take-at : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (size pos k : ℕ) → Sane g (length bs)
+  → ((i : ℕ) → i < length cs → in_volume g (get_or cs i 0) ≡ true) → pos / g.cluster < length cs
+  → k ≤ size - pos → pos % g.cluster + k ≤ g.cluster
+  → take k (drop pos (take size (bytes_of bs g cs)))
+    ≡ take k (drop (pos % g.cluster) (cluster_bytes bs g (get_or cs (pos / g.cluster) 0)))
+take-at bs g cs size pos k s iv lt ks kc =
+  let j : ℕ = pos / g.cluster in
+  let r : ℕ = pos % g.cluster in
+  let cl : ℕ = g.cluster in
+  let pj : pos ≡ j * cl + r = omega (div-add-mod pos cl) in
+  let lens : (i : ℕ) → i < j → length (cluster_bytes bs g (get_or cs i 0)) ≡ cl =
+    λ i h. cluster-length bs g (get_or cs i 0) s (iv i (omega (h, lt))) in
+  let lj : length (cluster_bytes bs g (get_or cs j 0)) ≡ cl = cluster-length bs g (get_or cs j 0) s (iv j lt) in
+  let rest : List ℕ = bytes_of bs g (drop (suc j) cs) in
+  let cj : List ℕ = cluster_bytes bs g (get_or cs j 0) in
+  let D : drop pos (bytes_of bs g cs) ≡ drop r (cj ++ rest) =
+    ap (λ x. drop x (bytes_of bs g cs)) pj ∙ sym (drop-drop r (j * cl) (bytes_of bs g cs))
+      ∙ ap (drop r) (drop-clusters bs g j cs lens (omega lt) ∙ bytes-at bs g j cs lt) in
+  let T : take k (drop pos (take size (bytes_of bs g cs))) ≡ take k (drop pos (bytes_of bs g cs)) =
+    ap (take k) (drop-take pos size (bytes_of bs g cs)) ∙ take-take k (size - pos) (drop pos (bytes_of bs g cs))
+      ∙ ap (λ x. take x (drop pos (bytes_of bs g cs))) (omega ks) in
+  let rl : r ≤ length cj = omega (lj, kc) in
+  let kl : k ≤ length (drop r cj) = grind (lengths, lj, kc) in
+  T ∙ ap (take k) D ∙ ap (take k) (drop-append_of_le r cj rest rl) ∙ take-append_of_le k (drop r cj) rest kl
+
+-- On a volume whose boot sector is sane, a read at any position of a file whose bytes the tree reads gives those
+-- bytes there: from `pos`, to the end of the file, of the room for `n`, or of the cluster, whichever comes first.
+pub read-in-tree : (bs : List ℕ) (g : Geometry) (e : Entry) (c : List ℕ) (pos n : ℕ) → Sane g (length bs)
+  → file_bytes bs g e ≡ Ok c
+  → read_file bs g e.first e.size pos n ≡ Ok (take (min3 n (e.size - pos) (g.cluster - pos % g.cluster)) (drop pos c))
+read-in-tree bs g e c pos n s h = go (min3 n (e.size - pos) (g.cluster - pos % g.cluster)) refl
+  where
+    go : (k : ℕ) → min3 n (e.size - pos) (g.cluster - pos % g.cluster) ≡ k
+      → read_file bs g e.first e.size pos n ≡ Ok (take (min3 n (e.size - pos) (g.cluster - pos % g.cluster)) (drop pos c))
+    go zero q = rw q refl
+    go (suc k1) q = by_in (in_volume g e.first) refl ∙ ap (λ x. Ok (take x (drop pos c))) (sym q)
+      where
+        by_in : (b : Bool) → in_volume g e.first ≡ b
+          → read_file bs g e.first e.size pos n ≡ Ok (take (suc k1) (drop pos c))
+        by_in false qb =
+          let sz : eqb e.size 0 ≡ false = grind (q) in
+          let t : file_bytes bs g e ≡ Err (Chain e.first) = rw (sz, qb) refl in
+          absurd (cc (sym h ∙ t))
+        by_in true qb = by_chain (clusters bs g e.first (needed g e.size)) refl
+          where
+            by_chain : (r : Result (List ℕ) Error) → clusters bs g e.first (needed g e.size) ≡ r
+              → read_file bs g e.first e.size pos n ≡ Ok (take (suc k1) (drop pos c))
+            by_chain (Err x) qr =
+              let sz : eqb e.size 0 ≡ false = grind (q) in
+              let t : file_bytes bs g e ≡ Err x = rw (sz, qb, qr) refl in
+              absurd (cc (sym h ∙ t))
+            by_chain (Ok cs) qr =
+              let k : ℕ = suc k1 in
+              let cl : ℕ = g.cluster in
+              let cp : 512 ≤ cl = grind (s.0, s.2, s.4) in
+              let kb : (k ≤ n) × (k ≤ e.size - pos) × (k ≤ cl - pos % cl) = grind (q) in
+              let sz : eqb e.size 0 ≡ false = grind (kb.1) in
+              let t2 : file_bytes bs g e ≡ Ok (take e.size (bytes_of bs g cs)) = rw (sz, qb, qr) refl in
+              let ec : c ≡ take e.size (bytes_of bs g cs) = cc (sym h ∙ t2) in
+              let m : ℕ = needed g e.size in
+              let jm : pos / cl < m =
+                let d = div-mul-le_self pos cl in
+                let w : pos / cl + 1 ≤ (e.size + cl - 1) / cl =
+                  (le-div_iff_mul-le {k = cl} {x = pos / cl + 1} {y = e.size + cl - 1} (omega cp)).1
+                    (omega (d, kb.1)) in
+                omega w in
+              let R = clusters-reached-pos bs g m e.first cs (omega jm) qr in
+              let A : along bs g e.first (pos / cl) ≡ Ok (get_or cs (pos / cl) 0) = R.1 (pos / cl) jm in
+              let iv : (i : ℕ) → i < length cs → in_volume g (get_or cs i 0) ≡ true =
+                λ i lt. along-in bs g e.first i (get_or cs i 0) qb (R.1 i (omega (lt, R.0))) in
+              let kc : pos % cl + k ≤ cl = omega (kb.2, mod-lt pos {m = cl} (omega cp)) in
+              let ke : eqb k 0 ≡ false = grind in
+              let RF : read_file bs g e.first e.size pos n
+                    ≡ Ok (take k (drop (pos % cl) (cluster_bytes bs g (get_or cs (pos / cl) 0)))) =
+                rw (q, ke, qb, A) refl in
+              RF ∙ ap Ok (sym (take-at bs g cs e.size pos k s iv (omega (jm, R.0)) kb.1 kc)
+                ∙ ap (λ x. take k (drop pos x)) (sym ec))

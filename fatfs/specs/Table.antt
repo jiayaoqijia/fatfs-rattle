@@ -1,0 +1,82 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The file allocation table: for each cluster, the next one of its chain, or that it is free, bad or the last. A
+-- chain only goes to clusters of the volume, and never through a free or bad one; a directory's chain that comes
+-- round to a cluster again is found out, since no chain without a repeat is longer than the number of clusters.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Boot use Geometry, at, le
+from Rattle.fatfs.types use Chain, Error, Loop, Short
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The entry of cluster `n`, as the table stores it: 12 bits, packed two in three bytes; 16 bits; or the low 28 of 32.
+abbrev pub raw : List ℕ → Geometry → ℕ → ℕ
+raw bs g n =
+  cond (eqb g.kind 12)
+    (let v : ℕ = le bs (g.fat_at + n + n / 2) 2 in cond (eqb (n % 2) 0) (v % 4096) (v / 16))
+    (cond (eqb g.kind 16) (le bs (g.fat_at + 2 * n) 2) (le bs (g.fat_at + 4 * n) 4 % 268435456))
+
+-- The largest number of each kind, whose entries from 7 below it on mean bad (7) and the end (8 to 15).
+abbrev pub top : Geometry → ℕ
+top g = cond (eqb g.kind 12) 4095 (cond (eqb g.kind 16) 65535 268435455)
+
+-- Whether `n` is a cluster of the volume.
+abbrev pub in_volume : Geometry → ℕ → Bool
+in_volume g n = leb 2 n && ltb n (g.clusters + 2)
+
+-- After cluster `n`: the next one, or none at the end. A free or bad cluster, a number outside the volume, and in
+-- FAT32 a cluster whose own number means bad or the end, break the chain.
+abbrev pub step : List ℕ → Geometry → ℕ → Result (Option ℕ) Error
+step bs g n =
+  let v : ℕ = raw bs g n in
+  cond (eqb g.kind 32 && leb (top g - 8) n) (Err (Chain n)) (
+  cond (leb (top g - 7) v) (Ok none) (
+  cond (in_volume g v) (Ok (some v)) (Err (Chain n))))
+
+-- The first `k` clusters of the chain from `n`.
+unfoldable pub clusters : List ℕ → Geometry → ℕ → ℕ → Result (List ℕ) Error
+clusters bs g n zero = Ok []
+clusters bs g n (suc k) =
+  cond (eqb k 0) (Ok (n ∷ [])) (
+    elim (step bs g n) [
+      Err e ↦ Err e
+    | Ok o ↦ elim o [
+        none ↦ Err (Short n)
+      | some m ↦ elim (clusters bs g m k) [ Err e ↦ Err e | Ok rest ↦ Ok (n ∷ rest) ] ] ])
+
+-- A list put in front of a result's list.
+abbrev pub prepend : List ℕ → Result (List ℕ) Error → Result (List ℕ) Error
+prepend acc r = elim r [ Err e ↦ Err e | Ok l ↦ Ok (acc ++ l) ]
+
+-- The whole chain from `n`, to its end, in at most `fuel` clusters.
+unfoldable pub chain_to_end : List ℕ → Geometry → ℕ → ℕ → Result (List ℕ) Error
+chain_to_end bs g n zero = Err (Loop n)
+chain_to_end bs g n (suc fuel) =
+  elim (step bs g n) [
+    Err e ↦ Err e
+  | Ok o ↦ elim o [
+      none ↦ Ok (n ∷ [])
+    | some m ↦ elim (chain_to_end bs g m fuel) [ Err e ↦ Err e | Ok rest ↦ Ok (n ∷ rest) ] ] ]
+
+abbrev pub chain : List ℕ → Geometry → ℕ → Result (List ℕ) Error
+chain bs g n = cond (in_volume g n) (chain_to_end bs g n g.clusters) (Err (Chain n))
+
+-- The bytes of a cluster, and of a list of them.
+abbrev pub cluster_bytes : List ℕ → Geometry → ℕ → List ℕ
+cluster_bytes bs g n = take g.cluster (drop (g.data_at + (n - 2) * g.cluster) bs)
+
+unfoldable pub bytes_of : List ℕ → Geometry → List ℕ → List ℕ
+bytes_of bs g [] = []
+bytes_of bs g (n ∷ ns) = cluster_bytes bs g n ++ bytes_of bs g ns
+
+-- The number of free clusters.
+unfoldable pub free_count : List ℕ → Geometry → ℕ → ℕ
+free_count bs g zero = 0
+free_count bs g (suc i) = free_count bs g i + cond (eqb (raw bs g (i + 2)) 0) 1 0

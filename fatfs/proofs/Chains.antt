@@ -1,0 +1,205 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Chains ⦃this_target : ThisTarget⦄ where
+
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The loop that follows a chain of clusters: each step adds the cluster it is at, and ends, fails or goes on.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, false, inl, inr, refl, true, ◌*◌, ◌^◌, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.needs use
+    impl-FileSystem-D-sane-returns-clause-sane-goal,
+    table-chain-loop-fuel-preserved-goal, table-chain-returns-goal, table-chain-returns-in-Err-goal,
+    table-chain-returns-in-None-goal, read-read_cluster-read_bytes-requires-goal,
+    read-chain_bytes-read_clusters-requires-goal, read-dir_bytes-read_bytes-requires-goal
+from Rattle.fatfs.specs.Boot use Geometry, Got
+from Rattle.fatfs.crate.proofs.Bounds use cluster-fits, root-fits
+from native.List use get_or, length
+from Rattle.fatfs.specs.Table use chain, chain_to_end, in_volume, prepend, step
+from Rattle.fatfs.types use Chain, Error, Io, Loop
+from std.List use append-nil, append_assoc
+from native.List use get_or, lengths
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub prepend-snoc : (a : List ℕ) (n : ℕ) (r : Result (List ℕ) Error) → prepend (a ++ (n ∷ [])) r ≡ prepend a (prepend (n ∷ []) r)
+prepend-snoc a n (Err e) = refl
+prepend-snoc a n (Ok l) = ap Ok (append_assoc a (n ∷ []) l)
+
+pub cte-err : (bs : List ℕ) (g : Geometry) (n f : ℕ) (e : Error) → step bs g n ≡ Err e → chain_to_end bs g n (suc f) ≡ Err e
+unfolding chain_to_end
+cte-err bs g n f e h = rw h refl
+
+pub cte-none : (bs : List ℕ) (g : Geometry) (n f : ℕ) → step bs g n ≡ Ok none → chain_to_end bs g n (suc f) ≡ Ok (n ∷ [])
+unfolding chain_to_end
+cte-none bs g n f h = rw h refl
+
+pub cte-some : (bs : List ℕ) (g : Geometry) (n f m : ℕ) → step bs g n ≡ Ok (some m)
+  → chain_to_end bs g n (suc f) ≡ prepend (n ∷ []) (chain_to_end bs g m f)
+unfolding chain_to_end
+cte-some bs g n f m h = rw h (go (chain_to_end bs g m f))
+  where
+    go : (r : Result (List ℕ) Error) → elim r [ Err e ↦ Err e | Ok rest ↦ Ok (n ∷ rest) ] ≡ prepend (n ∷ []) r
+    go (Err e) = refl
+    go (Ok l) = refl
+
+pub cte-zero : (bs : List ℕ) (g : Geometry) (n : ℕ) → chain_to_end bs g n zero ≡ Err (Loop n)
+unfolding chain_to_end
+cte-zero bs g n = refl
+
+pub step-some : (bs : List ℕ) (g : Geometry) (n m : ℕ) → step bs g n ≡ Ok (some m) → in_volume g m ≡ true
+step-some bs g n m h = grind (h)
+
+-- The cases of a step that the device may have failed in.
+pub got-err : (fl : Bool) (bs : List ℕ) (g : Geometry) (out : List ℕ) (cur f : ℕ) (x : Result (List ℕ) Error) (e : Error)
+  → prepend out (chain_to_end bs g cur (suc f)) ≡ x → Got fl (Err e) (step bs g cur) → Got fl (Err e) x
+got-err fl bs g out cur f x e p (inl q) = inl (sym (ap (prepend out) (cte-err bs g cur f e (sym q))) ∙ p)
+got-err fl bs g out cur f x e p (inr q) = let ei : e ≡ Io = cc q.1 in inr (q.0, rw ei refl)
+
+pub got-none : (fl : Bool) (bs : List ℕ) (g : Geometry) (out : List ℕ) (cur f : ℕ) (x : Result (List ℕ) Error)
+  → prepend out (chain_to_end bs g cur (suc f)) ≡ x → Got fl (Ok none) (step bs g cur) → Got fl (Ok (out ++ (cur ∷ []))) x
+got-none fl bs g out cur f x p (inl q) = inl (sym (ap (prepend out) (cte-none bs g cur f (sym q))) ∙ p)
+got-none fl bs g out cur f x p (inr q) = absurd (cc q.1)
+
+pub got-some : (fl : Bool) (bs : List ℕ) (g : Geometry) (out : List ℕ) (cur f m : ℕ) (x : Result (List ℕ) Error)
+  → prepend out (chain_to_end bs g cur (suc f)) ≡ x → Got fl (Ok (some m)) (step bs g cur)
+  → (in_volume g m ≡ true) × (prepend (out ++ (cur ∷ [])) (chain_to_end bs g m f) ≡ x)
+got-some fl bs g out cur f m x p (inl q) =
+  ( step-some bs g cur m (sym q)
+  , prepend-snoc out cur (chain_to_end bs g m f) ∙ sym (ap (prepend out) (cte-some bs g cur f m (sym q))) ∙ p )
+got-some fl bs g out cur f m x p (inr q) = absurd (cc q.1)
+
+-- A chain that ends holds only clusters of the volume, no more of them than its fuel.
+abbrev pub InVolume : Geometry → List ℕ → ℕ → Type 0
+InVolume g cs f = ((k : ℕ) → k < length cs → in_volume g (get_or cs k 0) ≡ true) × (length cs ≤ f)
+
+pub in-cons : (g : Geometry) (n : ℕ) (rest : List ℕ) (f : ℕ) → in_volume g n ≡ true → InVolume g rest f
+  → InVolume g (n ∷ rest) (suc f)
+in-cons g n rest f iv h = (go, omega h.1)
+  where
+    go : (k : ℕ) → k < length (n ∷ rest) → in_volume g (get_or (n ∷ rest) k 0) ≡ true
+    go zero lk = iv
+    go (suc k) lk = h.0 k (omega lk)
+
+pub cte-ok : (bs : List ℕ) (g : Geometry) (n f : ℕ) (cs : List ℕ) → in_volume g n ≡ true
+  → chain_to_end bs g n f ≡ Ok cs → InVolume g cs f
+cte-ok bs g n zero cs iv h = absurd (cc (sym (cte-zero bs g n) ∙ h))
+cte-ok bs g n (suc f) cs iv h =
+  by_step (λ m rest ivm hm. cte-ok bs g m f rest ivm hm) (step bs g n) refl
+  where
+    by_rest : ((m : ℕ) (rest : List ℕ) → in_volume g m ≡ true → chain_to_end bs g m f ≡ Ok rest → InVolume g rest f)
+      → (m : ℕ) → step bs g n ≡ Ok (some m) → (r : Result (List ℕ) Error) → chain_to_end bs g m f ≡ r
+      → InVolume g cs (suc f)
+    by_rest ih m q (Err e) q2 = absurd (cc (sym h ∙ cte-some bs g n f m q ∙ ap (prepend (n ∷ [])) q2))
+    by_rest ih m q (Ok rest) q2 =
+      let ec : cs ≡ n ∷ rest = cc (sym h ∙ cte-some bs g n f m q ∙ ap (prepend (n ∷ [])) q2) in
+      rw ec (in-cons g n rest f iv (ih m rest (step-some bs g n m q) q2))
+    by_step : ((m : ℕ) (rest : List ℕ) → in_volume g m ≡ true → chain_to_end bs g m f ≡ Ok rest → InVolume g rest f)
+      → (s : Result (Option ℕ) Error) → step bs g n ≡ s → InVolume g cs (suc f)
+    by_step ih (Err e) q = absurd (cc (sym (cte-err bs g n f e q) ∙ h))
+    by_step ih (Ok none) q =
+      let ec : cs ≡ n ∷ [] = cc (sym h ∙ cte-none bs g n f q) in
+      rw ec (in-cons g n [] f iv ((λ k lk. absurd (omega lk)), omega))
+    by_step ih (Ok (some m)) q = by_rest ih m q (chain_to_end bs g m f) refl
+
+pub chain-ok : (bs : List ℕ) (g : Geometry) (n : ℕ) (cs : List ℕ) → chain bs g n ≡ Ok cs → InVolume g cs g.clusters
+chain-ok bs g n cs h = by_in (in_volume g n) refl
+  where
+    by_in : (b : Bool) → in_volume g n ≡ b → InVolume g cs g.clusters
+    by_in true q =
+      let h2 : chain_to_end bs g n g.clusters ≡ Ok cs =
+        subst (λ b. cond b (chain_to_end bs g n g.clusters) (Err (Chain n)) ≡ Ok cs) q h in
+      cte-ok bs g n g.clusters cs q h2
+    by_in false q =
+      let h2 : Err (Chain n) ≡ Ok cs = subst (λ b. cond b (chain_to_end bs g n g.clusters) (Err (Chain n)) ≡ Ok cs) q h in
+      absurd (cc h2)
+
+pub table-chain-returns-in-Err {𝓁} : table-chain-returns-in-Err-goal {𝓁}
+table-chain-returns-in-Err generics known =
+  let I = known.loop-fuel.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let f : ℕ = known.loop-fuel.fuel - 1 in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega known.loop-fuel-test.is in
+  let p = subst (λ k. prepend known.loop-fuel.out (chain_to_end bs g known.loop-fuel.cur k) ≡ chain bs g known.args.n) ef I.3 in
+  got-err fl bs g known.loop-fuel.out known.loop-fuel.cur f (chain bs g known.args.n) known.in-Err.field-0 p
+    (subst (λ r. Got fl r (step bs g known.loop-fuel.cur)) known.in-Err.is known.step.ensures.value)
+
+pub table-chain-returns-in-None {𝓁} : table-chain-returns-in-None-goal {𝓁}
+table-chain-returns-in-None generics known =
+  let I = known.loop-fuel.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let f : ℕ = known.loop-fuel.fuel - 1 in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega known.loop-fuel-test.is in
+  let p = subst (λ k. prepend known.loop-fuel.out (chain_to_end bs g known.loop-fuel.cur k) ≡ chain bs g known.args.n) ef I.3 in
+  let G = subst (λ o. Got fl (Ok o) (step bs g known.loop-fuel.cur)) known.in-None.is
+    (subst (λ r. Got fl r (step bs g known.loop-fuel.cur)) known.in-Ok.is known.step.ensures.value) in
+  subst (λ l. Got fl (Ok l) (chain bs g known.args.n)) (sym known.push.ensures.value)
+    (got-none fl bs g known.loop-fuel.out known.loop-fuel.cur f (chain bs g known.args.n) p G)
+
+pub table-chain-loop-fuel-preserved {𝓁} : table-chain-loop-fuel-preserved-goal {𝓁}
+table-chain-loop-fuel-preserved generics known =
+  let I = known.loop-fuel.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let f : ℕ = known.fuel.result in
+  let ef : known.loop-fuel.fuel ≡ suc f = omega (known.fuel.is, known.loop-fuel-test.is) in
+  let p = subst (λ k. prepend known.loop-fuel.out (chain_to_end bs g known.loop-fuel.cur k) ≡ chain bs g known.args.n) ef I.3 in
+  let m : ℕ = known.in-Some.field-0 in
+  let G = subst (λ o. Got fl (Ok o) (step bs g known.loop-fuel.cur)) known.in-Some.is
+    (subst (λ r. Got fl r (step bs g known.loop-fuel.cur)) known.in-Ok.is known.step.ensures.value) in
+  let S = got-some fl bs g known.loop-fuel.out known.loop-fuel.cur f m (chain bs g known.args.n) p G in
+  let iv : (2 ≤ m) × (m < g.clusters + 2) = grind (S.0) in
+  ( iv.0, iv.1, grind (lengths, known.push.ensures.value, I.2, ef)
+  , subst (λ l. prepend l (chain_to_end bs g m f) ≡ chain bs g known.args.n) (sym known.push.ensures.value) S.1 )
+
+pub table-chain-returns {𝓁} : table-chain-returns-goal {𝓁}
+table-chain-returns generics known =
+  let I = known.loop-fuel.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let e0 : known.loop-fuel.fuel ≡ 0 = omega known.loop-fuel-test.is in
+  let p = subst (λ k. prepend known.loop-fuel.out (chain_to_end bs g known.loop-fuel.cur k) ≡ chain bs g known.args.n) e0 I.3 in
+  inl (sym (ap (prepend known.loop-fuel.out) (cte-zero bs g known.loop-fuel.cur)) ∙ p)
+
+pub read-read_cluster-read_bytes-requires {𝓁} : read-read_cluster-read_bytes-requires-goal {𝓁}
+read-read_cluster-read_bytes-requires generics known =
+  let dev = known.fields_of-fs.dev in
+  let g : Geometry = known.fields_of-fs.g in
+  let S = known.invariant_of-fs.good.1 in
+  let e = known.fields_of-fs.is in
+  let iv : in_volume g known.args.n ≡ true = subst (λ x. in_volume x.1 known.args.n ≡ true) e known.requires in
+  let b : (2 ≤ known.args.n) × (known.args.n < g.clusters + 2) = grind (iv) in
+  let c = cluster-fits g (length (generics.D-Device.bytes dev)) known.args.n S b.0 b.1 in
+  let eg = known.fields_of-fs-g.is in
+  let L : ℕ = length (generics.D-Device.bytes dev) in
+  rw e (subst (λ x. (x.data_at + (known.args.n - 2) * x.cluster + x.cluster ≤ L) × (x.cluster ≤ 2 ^ 22)) eg c)
+
+pub read-chain_bytes-read_clusters-requires {𝓁} : read-chain_bytes-read_clusters-requires-goal {𝓁}
+read-chain_bytes-read_clusters-requires generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let cs : List ℕ = known.in-Ok.field-0 in
+  let G : Got fl (Ok cs) (chain bs g known.args.n) =
+    subst (λ r. Got fl r (chain bs g known.args.n)) known.in-Ok.is known.chain.ensures.value in
+  let ok : InVolume g cs g.clusters = elim G [ inl p ↦ chain-ok bs g known.args.n cs (sym p) | inr p ↦ absurd (cc p.1) ] in
+  rw known.deref.ensures.value (record { unnamed-1 = ok.0; unnamed-2 = ok.1 })
+
+pub read-dir_bytes-read_bytes-requires {𝓁} : read-dir_bytes-read_bytes-requires-goal {𝓁}
+read-dir_bytes-read_bytes-requires generics known =
+  let dev = known.fields_of-fs.dev in
+  let g : Geometry = known.fields_of-fs.g in
+  let S = known.invariant_of-fs.good.1 in
+  let L : ℕ = length (generics.D-Device.bytes dev) in
+  let c = root-fits g L S in
+  rw known.fields_of-fs.is (subst (λ x. (x.root_at + x.root_bytes ≤ L) × (x.root_bytes ≤ 2 ^ 22)) known.fields_of-fs-g.is c)
+
+pub impl-FileSystem-D-sane-returns-clause-sane {𝓁} : impl-FileSystem-D-sane-returns-clause-sane-goal {𝓁}
+impl-FileSystem-D-sane-returns-clause-sane generics known = rw known.fields_of-self.is known.invariant_of-self.good.1

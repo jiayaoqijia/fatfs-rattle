@@ -1,0 +1,121 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Lemmas on names and paths: UTF-8 one character at a time, names compared one byte at a time, and the search of a
+-- directory one entry at a time.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, leb, length, not, refl, true, ℕ, ◌&&◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.fatfs.specs.Entries use Entry
+from Rattle.fatfs.specs.Read use find, matches, parts_from, same_bytes, utf8, utf8_of
+from Rattle.fatfs.specs.Tree use is_dot, upper
+from Rattle.fatfs.types use Error, NotFound
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub drop-past : {A : Type 0} (l : List A) (i : ℕ) → length l ≤ i → drop i l ≡ []
+drop-past [] zero h = refl
+drop-past [] (suc i) h = refl
+drop-past (x ∷ xs) zero h = absurd (omega h)
+drop-past (x ∷ xs) (suc i) h = drop-past xs i (omega h)
+
+pub len-zero : (l : List ℕ) → length l ≡ 0 → l ≡ []
+len-zero [] h = refl
+len-zero (x ∷ xs) h = absurd (omega h)
+
+pub utf8-nil : utf8 [] ≡ []
+unfolding utf8
+utf8-nil = refl
+
+pub utf8-snoc : (xs : List ℕ) (c : ℕ) → utf8 (xs ++ (c ∷ [])) ≡ utf8 xs ++ utf8_of c
+unfolding utf8
+utf8-snoc [] c = append-nil (utf8_of c)
+utf8-snoc (x ∷ xs) c = ap (λ t. utf8_of x ++ t) (utf8-snoc xs c) ∙ sym (append_assoc (utf8_of x) (utf8 xs) (utf8_of c))
+
+pub upper-length : (l : List ℕ) → length (upper l) ≡ length l
+unfolding upper
+upper-length [] = refl
+upper-length (c ∷ cs) = ap suc (upper-length cs)
+
+pub upper-nil : upper [] ≡ []
+unfolding upper
+upper-nil = refl
+
+pub same-nil : same_bytes [] [] ≡ true
+unfolding same_bytes
+same-nil = refl
+
+pub same-len : (x y : List ℕ) → length x ≢ length y → same_bytes x y ≡ false
+unfolding same_bytes
+same-len [] [] h = absurd (h refl)
+same-len [] (y ∷ ys) h = refl
+same-len (x ∷ xs) [] h = refl
+same-len (x ∷ xs) (y ∷ ys) h = grind (same-len xs ys (λ e. h (ap suc e)))
+
+-- One more byte of each name.
+pub same-step : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+  → same_bytes (upper (drop i a)) (upper (drop i b))
+    ≡ (eqb (cond (leb 97 x && leb x 122) (x - 32) x) (cond (leb 97 y && leb y 122) (y - 32) y)
+       && same_bytes (upper (drop (i + 1) a)) (upper (drop (i + 1) b)))
+unfolding upper same_bytes
+same-step a b i x y ha hb = rw (drop_next a i ha, drop_next b i hb) refl
+
+pub find-step : (es : List Entry) (part : List ℕ) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e
+  → find (drop i es) part ≡ cond (not (is_dot e) && matches e part) (Ok e) (find (drop (i + 1) es) part)
+unfolding find
+find-step es part i e h = rw (drop_next es i h) refl
+
+pub find-nil : (part : List ℕ) → find [] part ≡ Err NotFound
+unfolding find
+find-nil part = refl
+
+-- The byte where two names differ, or a byte they share.
+abbrev pub upc : ℕ → ℕ
+upc c = cond (leb 97 c && leb c 122) (c - 32) c
+
+pub same-step-false : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+  → eqb (upc x) (upc y) ≡ false → same_bytes (upper (drop i a)) (upper (drop i b)) ≡ false
+same-step-false a b i x y ha hb h = same-step a b i x y ha hb ∙ rw h refl
+
+pub same-step-true : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+  → eqb (upc x) (upc y) ≡ true
+  → same_bytes (upper (drop i a)) (upper (drop i b)) ≡ same_bytes (upper (drop (i + 1) a)) (upper (drop (i + 1) b))
+same-step-true a b i x y ha hb h = same-step a b i x y ha hb ∙ rw h refl
+
+pub find-skip : (es : List Entry) (part : List ℕ) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e
+  → (not (is_dot e) && matches e part) ≡ false → find (drop i es) part ≡ find (drop (i + 1) es) part
+find-skip es part i e h c = find-step es part i e h ∙ rw c refl
+
+pub find-hit : (es : List Entry) (part : List ℕ) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e
+  → (not (is_dot e) && matches e part) ≡ true → find (drop i es) part ≡ Ok e
+find-hit es part i e h c = find-step es part i e h ∙ rw c refl
+
+-- The steps of splitting a path.
+pub parts-byte : (p cur : List ℕ) (i c : ℕ) → get_elem? p i ≡ Some c → c ≢ 47
+  → parts_from (drop i p) cur ≡ parts_from (drop (i + 1) p) (cur ++ (c ∷ []))
+unfolding parts_from
+parts-byte p cur i c h n = let e : eqb c 47 ≡ false = grind (n) in rw (drop_next p i h, e) refl
+
+pub parts-skip : (p cur : List ℕ) (i c : ℕ) → get_elem? p i ≡ Some c → c ≡ 47 → length cur ≡ 0
+  → parts_from (drop i p) cur ≡ parts_from (drop (i + 1) p) []
+unfolding parts_from
+parts-skip p cur i c h s z = let e : eqb c 47 ≡ true = grind (s) in let f : eqb (length cur) 0 ≡ true = grind (z) in
+  rw (drop_next p i h, e, f) refl
+
+pub parts-cut : (p cur : List ℕ) (i c : ℕ) → get_elem? p i ≡ Some c → c ≡ 47 → length cur ≢ 0
+  → parts_from (drop i p) cur ≡ cur ∷ parts_from (drop (i + 1) p) []
+unfolding parts_from
+parts-cut p cur i c h s z = let e : eqb c 47 ≡ true = grind (s) in let f : eqb (length cur) 0 ≡ false = grind (z) in
+  rw (drop_next p i h, e, f) refl
+
+pub parts-end-empty : (p cur : List ℕ) (i : ℕ) → length p ≤ i → length cur ≡ 0 → parts_from (drop i p) cur ≡ []
+unfolding parts_from
+parts-end-empty p cur i h z = let f : eqb (length cur) 0 ≡ true = grind (z) in rw (drop-past p i h, f) refl
+
+pub parts-end : (p cur : List ℕ) (i : ℕ) → length p ≤ i → length cur ≢ 0 → parts_from (drop i p) cur ≡ cur ∷ []
+unfolding parts_from
+parts-end p cur i h z = let f : eqb (length cur) 0 ≡ false = grind (z) in rw (drop-past p i h, f) refl

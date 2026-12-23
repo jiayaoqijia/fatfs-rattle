@@ -1,0 +1,129 @@
+d /Dot.Dir.Name
+d /deep
+d /deep/level-00 with a long name
+d /deep/level-00 with a long name/level-01 with a long name
+d /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name
+d /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name
+d /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name
+d /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name/level-05 with a long name
+d /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name/level-05 with a long name/level-06 with a long name
+d /empty
+d /frag
+d /holes
+d /many
+f /  spaces 955 d9348da8d5f71826
+f /Dot.Dir.Name/inside.txt 33 66ebe2c0a5c6f995
+f /Long file name with spaces.text 2663 7cc4a99fa4397f26
+f /MixedCase.Txt 482 f0690498fd1dcf2e
+f /README.TXT 1943 2c252719b8803676
+f /a.b.c.d 2862 69738d44bf00ae36
+f /big.bin 300000 f50e6c67fcfbc922
+f /deep/level-00 with a long name/here.txt 100 7fa9b5b90c3f36ac
+f /deep/level-00 with a long name/level-01 with a long name/here.txt 101 9c30f302c6033f0a
+f /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/here.txt 102 d01ee92d2a258fbf
+f /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/here.txt 103 5187049d1d068ac4
+f /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name/here.txt 104 6ec55feb64d1cb5f
+f /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name/level-05 with a long name/here.txt 105 6ba89e7c780fa3a3
+f /deep/level-00 with a long name/level-01 with a long name/level-02 with a long name/level-03 with a long name/level-04 with a long name/level-05 with a long name/level-06 with a long name/here.txt 106 0937484bfe2bc535
+f /emoji 😀.txt 1786 347b6ec0472aba21
+f /frag/one.bin 40000 e2938a8981242f27
+f /frag/two.bin 40000 71d136143d989dba
+f /holes/after.txt 10 6fdf3889de7bbf22
+f /holes/entry number 1.txt 50 88cc531acae2a119
+f /holes/entry number 10.txt 50 02184722e075502e
+f /holes/entry number 11.txt 50 de73c50e7f998fbb
+f /holes/entry number 13.txt 50 f7b36032d269020e
+f /holes/entry number 14.txt 50 0bb4cb0d17acf6ea
+f /holes/entry number 16.txt 50 4907fd5fa3e75db5
+f /holes/entry number 17.txt 50 889fc92145c90b95
+f /holes/entry number 19.txt 50 94776b29203b8c0c
+f /holes/entry number 2.txt 50 b070274381d32da2
+f /holes/entry number 20.txt 50 2685abd67775549f
+f /holes/entry number 22.txt 50 d1baa30f89fdafa8
+f /holes/entry number 23.txt 50 a61efea1242724c3
+f /holes/entry number 25.txt 50 449723a1d8f22b2c
+f /holes/entry number 26.txt 50 2d85e661b257ed0f
+f /holes/entry number 28.txt 50 2ba45fc7033c9218
+f /holes/entry number 29.txt 50 441281164211f6ed
+f /holes/entry number 4.txt 50 269c8d9592cc8fb5
+f /holes/entry number 5.txt 50 f1c32f9a259300c4
+f /holes/entry number 7.txt 50 44bf5775a3bc8a0d
+f /holes/entry number 8.txt 50 62eff3a320679a71
+f /lower.txt 2369 e977183cb1216511
+f /many/file-00000.txt 467 d1625a24ddc792a8
+f /many/file-00001.txt 614 fc340494fb5be8ee
+f /many/file-00002.txt 291 0d8ade8ac64e9414
+f /many/file-00003.txt 524 5037c3cedcf90382
+f /many/file-00004.txt 29 20dc8dcdd2a0f91f
+f /many/file-00005.txt 406 0cfb54377cd14f96
+f /many/file-00006.txt 221 969f52842ff80a47
+f /many/file-00007.txt 672 c7ad6904874b594c
+f /many/file-00008.txt 276 0a30756941050ba1
+f /many/file-00009.txt 300 754ab0ee7611337a
+f /many/file-00010.txt 116 da2516067fb99ce3
+f /many/file-00011.txt 94 7e1488d90e8c3b0d
+f /many/file-00012.txt 293 97e4880575c49966
+f /many/file-00013.txt 486 58afed0047d3794b
+f /many/file-00014.txt 502 fcbc8116995ccbb9
+f /many/file-00015.txt 226 91faabed82f0dfc7
+f /many/file-00016.txt 272 6903d4eb09824920
+f /many/file-00017.txt 436 ecd7be1816ee1876
+f /many/file-00018.txt 106 5333a303dec8c1ba
+f /many/file-00019.txt 39 3b6e7551e8ff49b6
+f /many/file-00020.txt 0 cbf29ce484222325
+f /many/file-00021.txt 244 3c4a3e5772415a8b
+f /many/file-00022.txt 295 dfdd9e0c910fcd73
+f /many/file-00023.txt 519 47ed0891cd9a6c8f
+f /many/file-00024.txt 454 888600f4db04e5df
+f /many/file-00025.txt 391 be515b29b6d699d8
+f /many/file-00026.txt 461 b1a4b8fdc869dae0
+f /many/file-00027.txt 280 14fd86b87aae783a
+f /many/file-00028.txt 49 d5f6bbced2faef1c
+f /many/file-00029.txt 563 fae5de0fea7ad874
+f /many/file-00030.txt 477 af986fe2ad609d30
+f /many/file-00031.txt 178 efceeaca59056748
+f /many/file-00032.txt 363 ada32ec8e7a5a539
+f /many/file-00033.txt 568 b20353ac1dde6479
+f /many/file-00034.txt 29 71f8a86740d4b053
+f /many/file-00035.txt 433 bd7ef5c15b7af03c
+f /many/file-00036.txt 334 77d6df018beda46c
+f /many/file-00037.txt 612 6e4ecdfecf9c1810
+f /many/file-00038.txt 152 9524843ea2bed060
+f /many/file-00039.txt 592 974f2590c148f6dc
+f /many/file-00040.txt 219 585ce94cc07a0803
+f /many/file-00041.txt 247 6b9c5c609f118f7d
+f /many/file-00042.txt 421 14131314faa85708
+f /many/file-00043.txt 197 ba7fe0b23e50dd10
+f /many/file-00044.txt 74 ec615bcd51a50df9
+f /many/file-00045.txt 10 bba947fbdcf292ed
+f /many/file-00046.txt 359 3dda53a85bd10717
+f /many/file-00047.txt 298 ff07d73644f74f6e
+f /many/file-00048.txt 178 7d8b3b240ede086e
+f /many/file-00049.txt 355 8e16ddde49516bf6
+f /many/file-00050.txt 521 ff9e68d95e3e85c2
+f /many/file-00051.txt 63 5ab13f959e567b06
+f /many/file-00052.txt 370 7bab3ba5a2871cd5
+f /many/file-00053.txt 674 c997d9988821c0fc
+f /many/file-00054.txt 524 d56c484e72dc7f5f
+f /many/file-00055.txt 372 73a664d9efd8f45d
+f /many/file-00056.txt 451 48337e86df300eca
+f /many/file-00057.txt 110 4b1029996be5f551
+f /many/file-00058.txt 631 b6055e5269bde05a
+f /many/file-00059.txt 48 adc4376db4d94fe3
+f /noext 2814 fe9508531c051ac5
+f /size-0.bin 0 cbf29ce484222325
+f /size-1.bin 1 af647f4c86030185
+f /size-2047.bin 2047 a001c1a3cfdcbf0c
+f /size-2048.bin 2048 7c14f53dd2273370
+f /size-2049.bin 2049 373f5daaee82dbab
+f /size-4095.bin 4095 fe9b71224fd45c2c
+f /size-4096.bin 4096 98994df6c75f6d79
+f /size-4097.bin 4097 a1576663c6919aff
+f /size-511.bin 511 684f934abab92595
+f /size-512.bin 512 c1166d872c8169a5
+f /size-513.bin 513 de1e37c36eeeb865
+f /size-65539.bin 65539 4997582ec16028e8
+f /trailing.dots 956 ac7a58238f5f611f
+f /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.end 2710 190679f436a8f1ec
+f /Ünïcödé €.txt 1766 8411ade75a6bba3f
+f /日本語のファイル.txt 989 4fc0c50c69c02000

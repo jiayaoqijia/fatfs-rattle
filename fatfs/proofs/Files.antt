@@ -1,0 +1,273 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Files ⦃this_target : ThisTarget⦄ where
+
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The cluster at an index of a chain, found by going on from a cluster already found: one step at a time, and an
+-- error on the way is the error of every later index.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, not, refl, take, true, ℕ,
+    ◌%◌, ◌/◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
+from Rattle.fatfs.crate.needs use
+    file-locate-walk-init-goal, file-locate-walk-preserved-goal, file-locate-returns-in-Err-goal,
+    file-locate-returns-in-None-goal, file-read_part-read_bytes-requires-goal, file-read_part-returns-goal,
+    file-read-read_part-requires-goal, table-free_clusters-loop-i-init-goal, table-free_clusters-loop-i-preserved-goal
+from Rattle.fatfs.crate.proofs.Chains use step-some
+from Rattle.fatfs.crate.proofs.Bounds use cluster-fits, cluster-pos
+from Rattle.fatfs.specs.Read use min3
+from Rattle.fatfs.specs.Table use cluster_bytes, free_count, raw
+from native.List use drop-drop, drop-take, take-take
+from RattleGenerated.Prelude use min, ◌*◌, ◌^◌
+from Rattle.fatfs.specs.Boot use Geometry, Got
+from Rattle.fatfs.specs.Read use File, Tracks, along, cluster_at
+from Rattle.fatfs.specs.Table use in_volume, step
+from Rattle.fatfs.types use Chain, Error, Io, Short
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The cluster after `c`, or why there is none.
+abbrev pub next_of : ℕ → Result (Option ℕ) Error → Result ℕ Error
+next_of c r = elim r [ Err e ↦ Err e | Ok o ↦ elim o [ none ↦ Err (Short c) | some m ↦ Ok m ] ]
+
+abbrev pub next : List ℕ → Geometry → ℕ → Result ℕ Error
+next bs g c = next_of c (step bs g c)
+
+pub along-zero : (bs : List ℕ) (g : Geometry) (n : ℕ) → along bs g n 0 ≡ Ok n
+unfolding along
+along-zero bs g n = refl
+
+-- One step along, from what the table says after `n`.
+abbrev pub from_step : List ℕ → Geometry → ℕ → ℕ → Result (Option ℕ) Error → Result ℕ Error
+from_step bs g n k r = elim r [ Err e ↦ Err e | Ok o ↦ elim o [ none ↦ Err (Short n) | some m ↦ along bs g m k ] ]
+
+abbrev pub then_next : List ℕ → Geometry → Result ℕ Error → Result ℕ Error
+then_next bs g x = elim x [ Err e ↦ Err e | Ok c ↦ next bs g c ]
+
+pub along-suc : (bs : List ℕ) (g : Geometry) (n k : ℕ) → along bs g n (suc k) ≡ from_step bs g n k (step bs g n)
+unfolding along
+along-suc bs g n k = refl
+
+pub along-snoc : (bs : List ℕ) (g : Geometry) (n a : ℕ) → along bs g n (suc a) ≡ then_next bs g (along bs g n a)
+along-snoc bs g n zero = along-suc bs g n zero ∙ go (step bs g n) ∙ ap (then_next bs g) (sym (along-zero bs g n))
+  where
+    go : (r : Result (Option ℕ) Error) → from_step bs g n zero r ≡ next_of n r
+    go (Err e) = refl
+    go (Ok none) = refl
+    go (Ok (some m)) = along-zero bs g m
+along-snoc bs g n (suc a) =
+  along-suc bs g n (suc a) ∙ go (λ m. along-snoc bs g m a) (step bs g n) ∙ ap (then_next bs g) (sym (along-suc bs g n a))
+  where
+    go : ((m : ℕ) → along bs g m (suc a) ≡ then_next bs g (along bs g m a))
+      → (r : Result (Option ℕ) Error) → from_step bs g n (suc a) r ≡ then_next bs g (from_step bs g n a r)
+    go ih (Err e) = refl
+    go ih (Ok none) = refl
+    go ih (Ok (some m)) = ih m
+
+pub along-err : (bs : List ℕ) (g : Geometry) (n a d : ℕ) (e : Error) → along bs g n a ≡ Err e → along bs g n (a + d) ≡ Err e
+along-err bs g n a zero e h = ap (along bs g n) (omega) ∙ h
+along-err bs g n a (suc d) e h =
+  let ih = along-err bs g n a d e h in
+  ap (along bs g n) (omega) ∙ along-snoc bs g n (a + d) ∙ rw ih refl
+
+pub along-in : (bs : List ℕ) (g : Geometry) (n a c : ℕ) → in_volume g n ≡ true → along bs g n a ≡ Ok c → in_volume g c ≡ true
+unfolding along
+along-in bs g n zero c v h = let e : n ≡ c = cc h in subst (λ x. in_volume g x ≡ true) e v
+along-in bs g n (suc a) c v h = go (λ m v2 h2. along-in bs g m a c v2 h2) (step bs g n) refl
+  where
+    go : ((m : ℕ) → in_volume g m ≡ true → along bs g m a ≡ Ok c → in_volume g c ≡ true)
+      → (r : Result (Option ℕ) Error) → step bs g n ≡ r → in_volume g c ≡ true
+    go ih (Err e) q = let t : along bs g n (suc a) ≡ Err e = rw q refl in absurd (cc (sym h ∙ t))
+    go ih (Ok none) q = let t : along bs g n (suc a) ≡ Err (Short n) = rw q refl in absurd (cc (sym h ∙ t))
+    go ih (Ok (some m)) q =
+      let t : along bs g m a ≡ along bs g n (suc a) = rw q refl in ih m (step-some bs g n m q) (t ∙ h)
+
+-- An error at the step after the cluster at index `a` is the error at every index past `a`.
+pub ca-err : (bs : List ℕ) (g : Geometry) (first a k c : ℕ) (e : Error) → in_volume g first ≡ true
+  → along bs g first a ≡ Ok c → a < k → next bs g c ≡ Err e → cluster_at bs g first k ≡ Err e
+ca-err bs g first a k c e v h lt n =
+  let s : along bs g first (suc a) ≡ Err e = along-snoc bs g first a ∙ rw h n in
+  let t : along bs g first k ≡ Err e = ap (along bs g first) (omega) ∙ along-err bs g first (suc a) (k - suc a) e s in
+  rw v t
+
+pub along-next : (bs : List ℕ) (g : Geometry) (first a c m : ℕ) → along bs g first a ≡ Ok c
+  → step bs g c ≡ Ok (some m) → along bs g first (a + 1) ≡ Ok m
+along-next bs g first a c m h q = ap (along bs g first) (omega) ∙ along-snoc bs g first a ∙ rw (h, q) refl
+
+-- A step that the device failed in, or that went as the bytes say.
+pub got-lift : {A B : Type 0} (fl : Bool) (e : Error) (x : Result A Error) (y : Result B Error)
+  → Got fl (Err e) x → (x ≡ Err e → y ≡ Err e) → Got fl (Err e) y
+got-lift fl e x y (inl q) f = inl (sym (f (sym q)))
+got-lift fl e x y (inr q) f = let ei : e ≡ Io = cc q.1 in inr (q.0, rw ei refl)
+
+pub got-is : {A : Type 0} (fl : Bool) (a : A) (x : Result A Error) → Got fl (Ok a) x → x ≡ Ok a
+got-is fl a x (inl q) = sym q
+got-is fl a x (inr q) = absurd (cc q.1)
+
+pub file-locate-walk-init {𝓁} : file-locate-walk-init-goal {𝓁}
+file-locate-walk-init generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let F = known.fields_of-f in
+  let eg : known.args.fs.now.1 ≡ known.fields_of-fs.g = ap (λ x. x.1) known.fields_of-fs.is in
+  let F1 : F.first ≡ known.args.f.old.first = ap (λ x. x.first) (sym F.is) in
+  let F2 : F.size ≡ known.args.f.old.size = ap (λ x. x.size) (sym F.is) in
+  let F3 : F.pos ≡ known.args.f.old.pos = ap (λ x. x.pos) (sym F.is) in
+  elim known.if-restarts.branch [
+    inl way ↦
+      let v : in_volume g F.first ≡ true = rw eg (sym way.in_volume.ensures.value ∙ way.if-not-in_volume.is) in
+      rw (way.f-known-is, way.f-at-is, way.f-cur-is) (v, along-zero bs g F.first, v, refl, omega, F1, F2, F3)
+  | inr way ↦
+      let c0 : (not known.args.f.old.known || ltb known.args.k known.args.f.old.at) ≡ false =
+        sym known.restarts.ensures.value ∙ way.if-restarts.is in
+      let c : (not F.known || ltb known.args.k F.at) ≡ false = subst (λ x. (not x.known || ltb known.args.k x.at) ≡ false) F.is c0 in
+      let kn : F.known ≡ true = grind (c) in
+      let ak : F.at ≤ known.args.k = grind (c) in
+      let R : Tracks bs g (record { first = F.first; size = F.size; pos = F.pos; known = F.known; at = F.at; cur = F.cur }) =
+        subst (λ x. Tracks bs g x) F.is known.requires in
+      elim R [
+        inl q ↦ absurd (cc (sym kn ∙ q))
+      | inr q ↦ rw (way.f-known-is, way.f-at-is, way.f-cur-is)
+          (q.0, q.1, along-in bs g F.first F.at F.cur q.0 q.1, kn, ak, F1, F2, F3) ] ]
+
+pub file-locate-returns-in-Err {𝓁} : file-locate-returns-in-Err-goal {𝓁}
+file-locate-returns-in-Err generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let I = known.walk.invariant in
+  let first : ℕ = known.fields_of-f.first in
+  let cur : ℕ = known.walk.f-cur in
+  let e : Error = known.in-Err.field-0 in
+  let G : Got fl (Err e) (step bs g cur) = subst (λ r. Got fl r (step bs g cur)) known.in-Err.is known.step.ensures.value in
+  got-lift fl e (step bs g cur) (cluster_at bs g known.args.f.old.first known.args.k) G
+    (λ h. let n : next bs g cur ≡ Err e = rw h refl in
+      rw (← I.5) (ca-err bs g first known.walk.f-at known.args.k cur e I.0 I.1 known.walk-test.is n))
+
+pub file-locate-returns-in-None {𝓁} : file-locate-returns-in-None-goal {𝓁}
+file-locate-returns-in-None generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let I = known.walk.invariant in
+  let first : ℕ = known.fields_of-f.first in
+  let cur : ℕ = known.walk.f-cur in
+  let G : Got fl (Ok none) (step bs g cur) =
+    subst (λ r. Got fl r (step bs g cur)) (known.in-Ok.is ∙ ap Ok known.in-None.is) known.step.ensures.value in
+  let q : step bs g cur ≡ Ok none = got-is fl none (step bs g cur) G in
+  let n : next bs g cur ≡ Err (Short cur) = rw q refl in
+  inl (sym (rw (← I.5) (ca-err bs g first known.walk.f-at known.args.k cur (Short cur) I.0 I.1 known.walk-test.is n)))
+
+pub file-locate-walk-preserved {𝓁} : file-locate-walk-preserved-goal {𝓁}
+file-locate-walk-preserved generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let I = known.walk.invariant in
+  let first : ℕ = known.fields_of-f.first in
+  let cur : ℕ = known.walk.f-cur in
+  let m : ℕ = known.in-Some.field-0 in
+  let G : Got fl (Ok (some m)) (step bs g cur) =
+    subst (λ r. Got fl r (step bs g cur)) (known.in-Ok.is ∙ ap Ok known.in-Some.is) known.step.ensures.value in
+  let q : step bs g cur ≡ Ok (some m) = got-is fl (some m) (step bs g cur) G in
+  (I.0, along-next bs g first known.walk.f-at cur m I.1 q, step-some bs g cur m q, I.3, omega (known.walk-test.is), I.5, I.6, I.7)
+
+-- Part of a cluster is part of the device.
+pub part-eq : (l : List ℕ) (base cl off k : ℕ) → off + k ≤ cl
+  → take k (drop off (take cl (drop base l))) ≡ take k (drop (base + off) l)
+part-eq l base cl off k h =
+  ap (take k) (drop-take off cl (drop base l)) ∙ take-take k (cl - off) (drop off (drop base l))
+    ∙ ap (λ j. take j (drop off (drop base l))) (omega) ∙ ap (take k) (drop-drop off base l)
+
+pub file-read_part-read_bytes-requires {𝓁} : file-read_part-read_bytes-requires-goal {𝓁}
+file-read_part-read_bytes-requires generics known =
+  let dev = known.fields_of-fs.dev in
+  let g : Geometry = known.fields_of-fs.g in
+  let S = known.invariant_of-fs.good.1 in
+  let e = known.fields_of-fs.is in
+  let iv : in_volume g known.args.c ≡ true = subst (λ x. in_volume x.1 known.args.c ≡ true) e known.requires.0 in
+  let ok : known.args.off + known.args.k ≤ g.cluster = subst (λ x. known.args.off + known.args.k ≤ x.1.cluster) e known.requires.1 in
+  let b : (2 ≤ known.args.c) × (known.args.c < g.clusters + 2) = grind (iv) in
+  let L : ℕ = length (generics.D-Device.bytes dev) in
+  let c = cluster-fits g L known.args.c S b.0 b.1 in
+  let eg = known.fields_of-fs-g.is in
+  let c2 : (g.data_at + (known.args.c - 2) * g.cluster + known.args.off + known.args.k ≤ L) × (known.args.k ≤ 2 ^ 22) =
+    (omega (c.0, ok), omega (c.1, ok)) in
+  rw e (subst (λ x. (x.data_at + (known.args.c - 2) * x.cluster + known.args.off + known.args.k ≤ L) × (known.args.k ≤ 2 ^ 22)) eg c2)
+
+pub file-read_part-returns {𝓁} : file-read_part-returns-goal {𝓁}
+file-read_part-returns generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let e = known.fields_of-fs.is in
+  let eg = known.fields_of-fs-g.is in
+  let base : ℕ = g.data_at + (known.args.c - 2) * g.cluster in
+  let P : take known.args.k (drop known.args.off (cluster_bytes bs g known.args.c)) ≡ take known.args.k (drop (base + known.args.off) bs) =
+    part-eq bs base g.cluster known.args.off known.args.k known.requires.1 in
+  let B : known.fields_of-fs-g.data_at + (known.args.c - 2) * known.fields_of-fs-g.cluster ≡ base =
+    rw (e, eg) refl in
+  rw (P, ← B) known.read_bytes.ensures.value
+
+-- A cluster that a chain reaches is in the volume.
+pub ca-in : (bs : List ℕ) (g : Geometry) (first k c : ℕ) → cluster_at bs g first k ≡ Ok c → in_volume g c ≡ true
+ca-in bs g first k c h = go (in_volume g first) refl
+  where
+    go : (b : Bool) → in_volume g first ≡ b → in_volume g c ≡ true
+    go true q = along-in bs g first k c q (let t : cluster_at bs g first k ≡ along bs g first k = rw q refl in sym t ∙ h)
+    go false q = let t : cluster_at bs g first k ≡ Err (Chain first) = rw q refl in absurd (cc (sym h ∙ t))
+
+pub min3-le : (a b c : ℕ) → min3 a b c ≤ c
+min3-le a b c = grind
+
+pub file-read-read_part-requires {𝓁} : file-read-read_part-requires-goal {𝓁}
+file-read-read_part-requires generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let c : ℕ = known.in-Ok.field-0 in
+  let first : ℕ = known.args.f.old.first in
+  let k : ℕ = known.fields_of-f.pos / known.fields_of-fs-g.cluster in
+  let G : Got fl (Ok c) (cluster_at bs g first k) =
+    subst (λ r. Got fl r (cluster_at bs g first k)) known.in-Ok.is known.locate.ensures.value in
+  let iv = ca-in bs g first k c (got-is fl c (cluster_at bs g first k) G) in
+  let S = known.invariant_of-fs.good.1 in
+  let cp0 = cluster-pos known.fields_of-fs.g (length (generics.D-Device.bytes known.fields_of-fs.dev)) S in
+  let cp : 512 ≤ known.fields_of-fs-g.cluster = subst (λ x. 512 ≤ x.cluster) known.fields_of-fs-g.is cp0 in
+  let m = min3-le known.args.n known.if-pos-size.left (known.fields_of-fs-g.cluster - known.off.result) in
+  let lt : known.off.result < known.fields_of-fs-g.cluster = grind (known.off.is, cp) in
+  let fit : known.off.result + known.min3-k.result ≤ known.fields_of-fs-g.cluster =
+    omega (m, lt, known.min3-k.ensures.value) in
+  let eg : g.cluster ≡ known.fields_of-fs-g.cluster = rw (known.fields_of-fs.is, known.fields_of-fs-g.is) refl in
+  (iv, rw eg fit)
+
+pub free-zero : (bs : List ℕ) (g : Geometry) → free_count bs g 0 ≡ 0
+unfolding free_count
+free-zero bs g = refl
+
+pub free-suc : (bs : List ℕ) (g : Geometry) (i : ℕ) → free_count bs g (i + 1) ≡ free_count bs g i + cond (eqb (raw bs g (i + 2)) 0) 1 0
+unfolding free_count
+free-suc bs g i = let e : i + 1 ≡ suc i = omega in ap (free_count bs g) e
+
+pub table-free_clusters-loop-i-init {𝓁} : table-free_clusters-loop-i-init-goal {𝓁}
+table-free_clusters-loop-i-init generics known =
+  (omega, omega, sym (free-zero (generics.D-Device.bytes known.args.fs.now.0) known.args.fs.now.1))
+
+pub table-free_clusters-loop-i-preserved {𝓁} : table-free_clusters-loop-i-preserved-goal {𝓁}
+table-free_clusters-loop-i-preserved generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.fs.now.0 in
+  let g : Geometry = known.args.fs.now.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.now.0 in
+  let I = known.loop-i.invariant in
+  let i : ℕ = known.loop-i.i in
+  let v : ℕ = known.in-Ok.field-0 in
+  let G : Got fl (Ok v) (Ok (raw bs g (i + 2))) = subst (λ r. Got fl r (Ok (raw bs g (i + 2)))) known.in-Ok.is known.raw.ensures.value in
+  let ev : v ≡ raw bs g (i + 2) = cc (sym (got-is fl v (Ok (raw bs g (i + 2))) G)) in
+  let ec : g.clusters ≡ known.fields_of-fs-g.clusters = rw (known.fields_of-fs.is, known.fields_of-fs-g.is) refl in
+  let one : known.one_if_free.result ≡ cond (eqb (raw bs g (i + 2)) 0) 1 0 = rw (← ev) known.one_if_free.ensures.value in
+  let le : known.one_if_free.result ≤ 1 = grind (known.one_if_free.ensures.value) in
+  ( omega (known.loop-i-test.is, known.i.is, ec), omega (I.1, known.n.is, known.i.is, le)
+  , known.n.is ∙ ap (λ x. x + known.one_if_free.result) I.2 ∙ ap (λ x. free_count bs g i + x) one
+      ∙ sym (free-suc bs g i) ∙ ap (free_count bs g) (sym known.i.is) )

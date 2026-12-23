@@ -1,0 +1,9 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What follows for callers. `Dirs`: what `iter` gives for a directory is the entries of the bytes that the tree reads
+-- for it, and the root's are the tree's top level. `Files`: a file that `open_file` or `to_file` gives can be read,
+-- and a read at any position of a file that the tree holds gives the tree's bytes there.
+
+pub mod Dirs
+pub mod Files

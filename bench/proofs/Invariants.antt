@@ -1,0 +1,22 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The benchmark's reading loop keeps a file whose kept cluster is the chain's, as `read` needs.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bench.crate.given use best_open-given, read_all-given
+from Rattle.fatfs.specs.Read use Tracks
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub read_all {𝓁} : read_all-given {𝓁, _}
+read_all = record {
+  loop-steps = λ now. Tracks now.fs.now.0.data now.fs.now.1 now.f;
+}
+
+abbrev pub best_open {𝓁} : best_open-given {𝓁, _}
+best_open = record {
+  loop-i = λ now. ⊤;
+  loop-steps = λ now. Tracks now.fs.now.0.data now.fs.now.1 now.f;
+}

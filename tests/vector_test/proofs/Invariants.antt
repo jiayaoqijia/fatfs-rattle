@@ -1,0 +1,20 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The test's reading loops keep a file whose kept cluster is the chain's, as `read` needs.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.vector_test.crate.given use read_entry-given, read_path-given
+from Rattle.fatfs.specs.Read use Tracks
+
+abbrev pub read_path {𝓁} : read_path-given {𝓁, _}
+read_path = record {
+  loop-n = λ now. Tracks now.fs.now.0.data now.fs.now.1 now.f;
+}
+
+abbrev pub read_entry {𝓁} : read_entry-given {𝓁, _}
+read_entry = record {
+  loop-n = λ now. Tracks now.fs.now.0.data now.fs.now.1 now.f;
+}

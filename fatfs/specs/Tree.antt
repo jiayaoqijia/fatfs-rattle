@@ -1,0 +1,167 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a volume holds: every file and directory under the root, by its path, with each file's bytes; and what makes a
+-- volume good: its chains end where the sizes say, no two share a cluster, no cluster in use is outside a chain, and no
+-- two names in a directory are the same, ignoring the case of ASCII letters.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Boot use Geometry, volume
+from Rattle.fatfs.specs.Entries use Entry, entries, is_dir
+from Rattle.fatfs.specs.Table use bytes_of, chain, chain_to_end, clusters, in_volume, raw, top
+from Rattle.fatfs.types use Chain, Error, Loop
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Contents
+
+-- The bytes of the root directory: a region of its own in FAT12 and FAT16, a chain in FAT32.
+abbrev pub root_bytes : List ℕ → Geometry → Result (List ℕ) Error
+root_bytes bs g =
+  cond (eqb g.kind 32)
+    (elim (chain bs g g.root_cluster) [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of bs g cs) ])
+    (Ok (take g.root_bytes (drop g.root_at bs)))
+
+-- The bytes of a directory that an entry names; cluster 0 is the root, as ".." in a directory of the root says.
+abbrev pub dir_bytes : List ℕ → Geometry → Entry → Result (List ℕ) Error
+dir_bytes bs g e =
+  cond (eqb e.first 0) (root_bytes bs g)
+    (elim (chain bs g e.first) [ Err e2 ↦ Err e2 | Ok cs ↦ Ok (bytes_of bs g cs) ])
+
+-- The number of clusters that `size` bytes take.
+abbrev pub needed : Geometry → ℕ → ℕ
+needed g size = (size + g.cluster - 1) / g.cluster
+
+-- The bytes of a file: the first `size` bytes of as many clusters of its chain as that takes.
+abbrev pub file_bytes : List ℕ → Geometry → Entry → Result (List ℕ) Error
+file_bytes bs g e =
+  cond (eqb e.size 0) (Ok []) (
+  cond (not (in_volume g e.first)) (Err (Chain e.first)) (
+  elim (clusters bs g e.first (needed g e.size)) [
+    Err e2 ↦ Err e2
+  | Ok cs ↦ Ok (take e.size (bytes_of bs g cs)) ]))
+
+-- ---- The tree
+
+pub record Item : Type 0 where
+  pub path : List (List ℕ)
+  pub entry : Entry
+  pub content : List ℕ
+
+-- "." and "..", which each directory but the root holds.
+abbrev pub is_dot : Entry → Bool
+is_dot e = is_dir e.attrs && (eqb (length e.short_name) 1 || eqb (length e.short_name) 2)
+  && eqb (get_or e.short_name 0 0) 46 && eqb (get_or e.short_name (length e.short_name - 1) 0) 46
+
+-- The items under a directory with entries `es` at `path`, given what the items under each subdirectory are.
+unfoldable pub items_over : List ℕ → Geometry → (List ℕ → List (List ℕ) → Result (List Item) Error) → List (List ℕ)
+  → List Entry → Result (List Item) Error
+items_over bs g sub path [] = Ok []
+items_over bs g sub path (e ∷ es) =
+  let p : List (List ℕ) = path ++ (e.name ∷ []) in
+  let rest : Result (List Item) Error = items_over bs g sub path es in
+  cond (is_dot e) rest (
+    cond (is_dir e.attrs)
+      (elim (dir_bytes bs g e) [
+         Err x ↦ Err x
+       | Ok d ↦ elim (sub d p) [
+           Err x ↦ Err x
+         | Ok below ↦ elim rest [ Err x ↦ Err x | Ok more ↦ Ok ((record { path = p; entry = e; content = [] } ∷ below) ++ more) ] ] ])
+      (elim (file_bytes bs g e) [
+         Err x ↦ Err x
+       | Ok c ↦ elim rest [ Err x ↦ Err x | Ok more ↦ Ok (record { path = p; entry = e; content = c } ∷ more) ] ]))
+
+-- Directories nested at most `depth` deep: a good volume has fewer levels than clusters.
+unfoldable pub items_in : List ℕ → Geometry → ℕ → List ℕ → List (List ℕ) → Result (List Item) Error
+items_in bs g zero d path = Err (Loop 0)
+items_in bs g (suc depth) d path = items_over bs g (λ d2 p2. items_in bs g depth d2 p2) path (entries d (eqb g.kind 32))
+
+-- Everything on the volume, depth first, in the order of the directories' entries.
+abbrev pub tree : List ℕ → Geometry → Result (List Item) Error
+tree bs g = elim (root_bytes bs g) [ Err e ↦ Err e | Ok d ↦ items_in bs g (g.clusters + 1) d [] ]
+
+-- ---- A good volume
+
+-- The whole chain of each item that has one; the root's chain first in FAT32. Each must end where its size says.
+unfoldable pub chains_of : List ℕ → Geometry → List Item → Option (List ℕ)
+chains_of bs g [] = some []
+chains_of bs g (it ∷ its) =
+  let e : Entry = it.entry in
+  elim (chains_of bs g its) [
+    none ↦ none
+  | some rest ↦
+      cond (is_dir e.attrs)
+        (elim (chain bs g e.first) [ Err x ↦ none | Ok cs ↦ some (cs ++ rest) ])
+        (cond (eqb e.size 0) (cond (eqb e.first 0) (some rest) none)
+          (elim (chain bs g e.first) [
+             Err x ↦ none
+           | Ok cs ↦ cond (eqb (length cs) (needed g e.size)) (some (cs ++ rest)) none ])) ]
+
+abbrev pub all_chains : List ℕ → Geometry → List Item → Option (List ℕ)
+all_chains bs g its =
+  elim (chains_of bs g its) [
+    none ↦ none
+  | some cs ↦ cond (eqb g.kind 32) (elim (chain bs g g.root_cluster) [ Err x ↦ none | Ok r ↦ some (r ++ cs) ]) (some cs) ]
+
+unfoldable pub count : ℕ → List ℕ → ℕ
+count x [] = 0
+count x (y ∷ ys) = cond (eqb x y) 1 0 + count x ys
+
+unfoldable pub nodup : List ℕ → Bool
+nodup [] = true
+nodup (x ∷ xs) = eqb (count x xs) 0 && nodup xs
+
+-- Every cluster that is neither free nor bad is in a chain.
+unfoldable pub none_lost : List ℕ → Geometry → List ℕ → ℕ → Bool
+none_lost bs g cs zero = true
+none_lost bs g cs (suc i) =
+  let n : ℕ = i + 2 in
+  let v : ℕ = raw bs g n in
+  none_lost bs g cs i && (eqb v 0 || eqb v (top g - 7) || ltb 0 (count n cs))
+
+-- Names in ASCII upper case, as lookups compare them.
+unfoldable pub upper : List ℕ → List ℕ
+upper [] = []
+upper (c ∷ cs) = cond (leb 97 c && leb c 122) (c - 32) c ∷ upper cs
+
+unfoldable pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (y ∷ ys) = false
+same (x ∷ xs) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+-- Two entries that a lookup could take one for the other: a name of one is a name of the other.
+abbrev pub clash : Entry → Entry → Bool
+clash a b =
+  same (upper a.name) (upper b.name) || same (upper a.name) (upper b.short_name)
+  || same (upper a.short_name) (upper b.name) || same (upper a.short_name) (upper b.short_name)
+
+abbrev pub parent : List (List ℕ) → List (List ℕ)
+parent p = take (length p - 1) p
+
+unfoldable pub apart_from : Item → List Item → Bool
+apart_from it [] = true
+apart_from it (o ∷ os) =
+  apart_from it os && not (eqb (length it.path) (length o.path) && same_paths (parent it.path) (parent o.path)
+    && clash it.entry o.entry)
+  where
+    same_paths : List (List ℕ) → List (List ℕ) → Bool
+    same_paths [] [] = true
+    same_paths [] (y ∷ ys) = false
+    same_paths (x ∷ xs) [] = false
+    same_paths (x ∷ xs) (y ∷ ys) = same x y && same_paths xs ys
+
+unfoldable pub names_apart : List Item → Bool
+names_apart [] = true
+names_apart (it ∷ its) = apart_from it its && names_apart its
+
+abbrev pub Good : List ℕ → Type 0
+Good bs =
+  (g : Geometry) × (volume bs ≡ Ok g) × (its : List Item) × (tree bs g ≡ Ok its) × (cs : List ℕ)
+  × (all_chains bs g its ≡ some cs) × (nodup cs ≡ true) × (none_lost bs g cs g.clusters ≡ true)
+  × (names_apart its ≡ true)

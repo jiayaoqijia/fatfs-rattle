@@ -1,0 +1,633 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The entries of a directory: short names, long names, and the scan of a directory's bytes.
+
+use crate::boot::le_at;
+use crate::Error;
+use crate::Dir;
+use crate::file::{start, File};
+use std::marker::Model;
+
+ghost { from native.List use replicate };
+
+/// `a` if `c`, else `b`.
+#[total]
+fn pick_at(c: bool, a: usize, b: usize) -> usize
+    ensures { result ≡ cond c a b }
+{
+    if c { a } else { b }
+}
+
+/// `a` if `c`, else `b`.
+#[total]
+fn pick32(c: bool, a: u32, b: u32) -> u32
+    ensures { result ≡ cond c a b }
+{
+    if c { a } else { b }
+}
+
+/// The length of `b[from..from + n]` without its spaces at the end.
+#[total]
+fn trimmed(b: &[u8], from: usize, n: usize) -> usize
+    requires { from + n ≤ length b.now }
+    ensures { result ≡ specs.keep_upto (λ c. eqb c 32) (take n (drop from b.now)) 0 0 }
+    ensures { result ≤ n }
+{
+    let mut last = 0;
+    let mut i = 0;
+    while i < n {
+        last = pick_at(b[from + i] == 32, last, i + 1);
+        i += 1;
+    }
+    last
+}
+
+/// A byte of a short name, in lower case if `low` says so.
+#[total]
+fn lowered(c: u32, low: bool) -> u32
+    ensures { result ≡ cond low (cond (leb 65 c && leb c 90) (c + 32) c) c }
+{
+    if low && 65 <= c && c <= 90 { c + 32 } else { c }
+}
+
+/// Puts the bytes `b[from..from + k]` at the end of `out`, in lower case if `low` says so.
+#[total]
+fn put_part(out: &mut Vec<u32>, b: &[u8], from: usize, k: usize, low: bool)
+    requires { from + k ≤ length b.now }
+    requires { length out.old ≤ 16 }
+    requires { k ≤ 8 }
+    ensures { out.new ≡ out.old ++ cond low (specs.lower (take k (drop from b.now))) (take k (drop from b.now)) }
+    ensures { length out.new ≡ length out.old + k }
+{
+    let mut i = 0;
+    while i < k {
+        out.push(lowered(b[from + i] as u32, low));
+        i += 1;
+    }
+}
+
+/// Whether a 5 stands first.
+#[total]
+fn is5(i: usize, c: u32) -> bool
+    ensures { result ≡ (eqb i 0 && eqb c 5) }
+{
+    i == 0 && c == 5
+}
+
+/// The name as characters: 5 first stands for 229, and bytes from 128 on for no known character.
+#[total]
+fn oem_first5(full: &[u32]) -> Vec<u32>
+    requires { length full.now ≤ 16 }
+    ensures { result ≡ specs.oem (specs.first5 full.now) }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < full.len() {
+        let c = pick32(is5(i, full[i]), 229, full[i]);
+        out.push(pick32(c < 128, c, 65533));
+        i += 1;
+    }
+    out
+}
+
+/// The dot and the extension, if there is one.
+#[total]
+fn put_ext(full: &mut Vec<u32>, b: &[u8], from: usize, ne: usize, low: bool)
+    requires { from + ne ≤ length b.now }
+    requires { length full.old ≤ 8 }
+    requires { ne ≤ 3 }
+    ensures {
+        full.new ≡ elim (cond low (specs.lower (take ne (drop from b.now))) (take ne (drop from b.now))) [
+            [] ↦ full.old | x ∷ xs ↦ full.old ++ (46 ∷ (x ∷ xs)) ]
+    }
+    ensures { length full.new ≤ length full.old + 1 + ne }
+{
+    if ne == 0 {
+        return;
+    }
+    full.push(46);
+    put_part(full, b, from, ne, low);
+}
+
+/// The short name of the entry at `o`, with its case flags.
+#[total]
+pub fn short_name(b: &[u8], o: usize, lb: bool, le: bool) -> Vec<u32>
+    requires { o + 11 ≤ length b.now }
+    ensures { result ≡ specs.short_of (take 11 (drop o b.now)) lb le }
+{
+    let nb = trimmed(b, o, 8);
+    let ne = trimmed(b, o + 8, 3);
+    let mut full = Vec::new();
+    put_part(&mut full, b, o, nb, lb);
+    put_ext(&mut full, b, o + 8, ne, le);
+    oem_first5(&full)
+}
+
+/// The checksum of the short name at `o`, which its long name's entries repeat.
+#[total]
+pub fn checksum(b: &[u8], o: usize) -> u64
+    requires { o + 11 ≤ length b.now }
+    ensures { result ≡ specs.checksum (take 11 (drop o b.now)) }
+{
+    let mut s: u64 = 0;
+    let mut i = 0;
+    while i < 11 {
+        s = (s % 2 * 128 + s / 2 + b[o + i] as u64) % 256;
+        i += 1;
+    }
+    s
+}
+
+/// The long name read so far: its UTF-16 units, the checksum its entries repeat, and the order of the last one.
+#[derive(Clone, Drop)]
+pub struct Run {
+    buf: Vec<u32>,
+    sum: u64,
+    index: u64,
+}
+
+impl Model for Run {
+    ghost Value = { specs.Run };
+    ghost Run = { λ buf sum index. record { buf = buf; sum = sum; index = index } };
+}
+
+impl Run {
+    /// No run.
+    #[total]
+    pub fn none() -> Run
+        ensures { result ≡ specs.no_run }
+    {
+        Run { buf: Vec::new(), sum: 0, index: 0 }
+    }
+}
+
+/// `n` zeros.
+#[total]
+fn zeros(n: usize) -> Vec<u32>
+    requires { n ≤ 512 }
+    ensures { result ≡ replicate n 0 }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+/// The 13 units of the long-name entry at `o` put in place `index` of `buf`.
+#[total]
+fn put_units(buf: &[u32], b: &[u8], o: usize, index: usize) -> Vec<u32>
+    requires { o + 32 ≤ length b.now }
+    requires { (1 ≤ index) × (index ≤ 31) × (length buf.now ≤ 416) }
+    ensures { result ≡ take (13 * (index - 1)) buf.now ++ specs.units b.now o ++ drop (13 * index) buf.now }
+    ensures { length result ≤ 13 * index + length buf.now }
+{
+    let mut out = Vec::new();
+    let a = 13 * (index - 1);
+    let len = buf.len();
+    let mut k = 0;
+    while k < a && k < len {
+        out.push(buf[k]);
+        k += 1;
+    }
+    out.push(le_at(b, o + 1, 2) as u32);
+    out.push(le_at(b, o + 3, 2) as u32);
+    out.push(le_at(b, o + 5, 2) as u32);
+    out.push(le_at(b, o + 7, 2) as u32);
+    out.push(le_at(b, o + 9, 2) as u32);
+    out.push(le_at(b, o + 14, 2) as u32);
+    out.push(le_at(b, o + 16, 2) as u32);
+    out.push(le_at(b, o + 18, 2) as u32);
+    out.push(le_at(b, o + 20, 2) as u32);
+    out.push(le_at(b, o + 22, 2) as u32);
+    out.push(le_at(b, o + 24, 2) as u32);
+    out.push(le_at(b, o + 28, 2) as u32);
+    out.push(le_at(b, o + 30, 2) as u32);
+    let s = 13 * index;
+    let mut m = s;
+    while m < len {
+        out.push(buf[m]);
+        m += 1;
+    }
+    out
+}
+
+/// The run after the long-name entry at `o`.
+#[total]
+pub fn add_part(r: &Run, b: &[u8], o: usize) -> Run
+    requires { o + 32 ≤ length b.now }
+    requires { length r.now.buf ≤ 416 }
+    ensures { result ≡ specs.add_part r.now b.now o }
+    ensures { length result.buf ≤ 416 }
+{
+    let order = b[o] as usize;
+    let index = order % 32;
+    let sum = b[o + 13] as u64;
+    if index == 0 {
+        return Run::none();
+    }
+    if order / 64 % 2 == 1 {
+        let z = zeros(13 * index);
+        return Run { buf: put_units(&z, b, o, index), sum, index: index as u64 };
+    }
+    if r.index == 0 || index as u64 != r.index - 1 || sum != r.sum {
+        return Run::none();
+    }
+    Run { buf: put_units(&r.buf, b, o, index), sum: r.sum, index: index as u64 }
+}
+
+/// A unit of padding after a long name.
+#[total]
+fn is_pad(c: u32) -> bool
+    ensures { result ≡ (eqb c 0 || eqb c 65535) }
+{
+    c == 0 || c == 65535
+}
+
+/// The number of units before the padding at the end: 0 and 65535.
+#[total]
+fn unpadded(buf: &[u32]) -> usize
+    ensures { result ≡ specs.keep_upto (λ c. eqb c 0 || eqb c 65535) buf.now 0 0 }
+    ensures { result ≤ length buf.now }
+{
+    let mut last = 0;
+    let mut i = 0;
+    while i < buf.len() {
+        last = pick_at(is_pad(buf[i]), last, i + 1);
+        i += 1;
+    }
+    last
+}
+
+/// The character at index `i` of the first `n` units of `us`, and how many units it takes.
+#[total]
+fn decode(us: &[u32], n: usize, i: usize) -> (u32, usize)
+    requires { (i < n) × (n ≤ length us.now) }
+    ensures { result ≡ specs.decode_at (take n us.now) i }
+{
+    let u = us[i];
+    if 55296 <= u && u < 56320 && i + 1 < n {
+        let w = us[i + 1];
+        if 56320 <= w && w < 57344 {
+            return (65536 + (u - 55296) * 1024 + (w - 56320), 2);
+        }
+    }
+    (pick32(55296 <= u && u < 57344, 65533, u), 1)
+}
+
+/// The first `n` units of `us` as characters.
+#[total]
+fn utf16(us: &[u32], n: usize) -> Vec<u32>
+    requires { n ≤ length us.now }
+    ensures { result ≡ specs.utf16 (take n us.now) }
+{
+    let mut out = Vec::new();
+    let mut fuel = n;
+    let mut i = 0;
+    while fuel > 0 && i < n {
+        let (c, w) = decode(us, n, i);
+        out.push(c);
+        i += w;
+        fuel -= 1;
+    }
+    out
+}
+
+/// The long name that the run `r` gives the short entry at `o`: empty unless the run ended at order 1 with the short
+/// name's checksum.
+#[total]
+pub fn long_name(r: &Run, b: &[u8], o: usize) -> Vec<u32>
+    requires { o + 11 ≤ length b.now }
+    ensures { result ≡ specs.long_of r.now (take 11 (drop o b.now)) }
+{
+    if r.index == 1 && r.sum == checksum(b, o) {
+        let n = unpadded(&r.buf);
+        return utf16(&r.buf, n);
+    }
+    Vec::new()
+}
+
+/// An entry of a directory: its name, short name, attributes, first cluster and size, and where it stands.
+#[derive(Clone, Drop)]
+pub struct Entry {
+    name: Vec<u32>,
+    short: Vec<u8>,
+    short_name: Vec<u32>,
+    attrs: u64,
+    first: u64,
+    size: u64,
+    at_index: u64,
+    from_index: u64,
+}
+
+impl Model for Entry {
+    ghost Value = { specs.Entry };
+    ghost Entry = {
+        λ name short short_name attrs first size at_index from_index.
+          record { name = name; short = short; short_name = short_name; attrs = attrs; first = first; size = size;
+                   at_index = at_index; from_index = from_index }
+    };
+}
+
+impl Entry {
+    /// The name as UTF-8: the long name if there is one, else the short name.
+    #[total]
+    pub fn name(&self) -> Vec<u8>
+        ensures { result ≡ specs.utf8_name self.now }
+    {
+        if self.name.len() > 0 {
+            return utf8(&self.name);
+        }
+        utf8(&self.short_name)
+    }
+
+    /// The short name as UTF-8, such as "README.TXT".
+    #[total]
+    pub fn short_name(&self) -> Vec<u8>
+        ensures { result ≡ specs.utf8 self.now.short_name }
+    {
+        utf8(&self.short_name)
+    }
+
+    /// Whether it is a directory.
+    #[total]
+    pub fn is_dir(&self) -> bool
+        ensures { result ≡ specs.is_dir self.now.attrs }
+    {
+        self.attrs / 16 % 2 == 1
+    }
+
+    /// The attribute byte.
+    #[total]
+    pub fn attributes(&self) -> u64
+        ensures { result ≡ self.now.attrs }
+    {
+        self.attrs
+    }
+
+    /// The size in bytes.
+    #[total]
+    pub fn len(&self) -> u64
+        ensures { result ≡ self.now.size }
+    {
+        self.size
+    }
+
+    /// The directory that the entry names, by its first cluster; ".." of a directory in the root names the root.
+    #[total]
+    pub fn to_dir(&self) -> Dir
+        ensures { result ≡ self.now.first }
+    {
+        Dir::at(self.first)
+    }
+
+    /// The file that the entry names, at its start.
+    #[total]
+    pub fn to_file(&self) -> File
+        ensures { result ≡ specs.start self.now.first self.now.size }
+        ensures fresh { (bs : List ℕ) (g : specs.Geometry) → specs.Tracks bs g result }
+    {
+        start(self.first, self.size)
+    }
+}
+
+/// The bytes `b[o..o + n]`.
+#[total]
+fn copy_bytes(b: &[u8], o: usize, n: usize) -> Vec<u8>
+    requires { o + n ≤ length b.now }
+    ensures { result ≡ take n (drop o b.now) }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(b[o + i]);
+        i += 1;
+    }
+    out
+}
+
+/// The long name if there is one, else the short name with its case flags.
+#[total]
+fn name_of(long: Vec<u32>, b: &[u8], o: usize, flags: u64) -> Vec<u32>
+    requires { o + 11 ≤ length b.now }
+    ensures {
+        result ≡ elim long [
+            [] ↦ specs.short_of (take 11 (drop o b.now)) (eqb (flags / 8 % 2) 1) (eqb (flags / 16 % 2) 1)
+          | c ∷ cs ↦ c ∷ cs ]
+    }
+{
+    if long.len() == 0 {
+        return short_name(b, o, flags / 8 % 2 == 1, flags / 16 % 2 == 1);
+    }
+    long
+}
+
+/// The high half of the first cluster, which only FAT32 keeps.
+#[total]
+fn high(b: &[u8], o: usize, hi32: bool) -> u64
+    requires { o + 22 ≤ length b.now }
+    ensures { result ≡ cond hi32 (specs.le b.now (o + 20) 2 * 65536) 0 }
+{
+    if hi32 { le_at(b, o + 20, 2) * 65536 } else { 0 }
+}
+
+/// The short entry at index `i`, after the run `r` that began at index `j`.
+#[total]
+pub fn entry_at(b: &[u8], i: usize, hi32: bool, j: usize, r: &Run) -> Entry
+    requires { 32 * i + 32 ≤ length b.now }
+    requires { j ≤ i }
+    ensures { result ≡ specs.entry_at b.now i hi32 j r.now }
+{
+    let o = 32 * i;
+    let flags = b[o + 12] as u64;
+    let long = long_name(r, b, o);
+    Entry {
+        name: name_of(long, b, o, flags),
+        short: copy_bytes(b, o, 11),
+        short_name: short_name(b, o, false, false),
+        attrs: b[o + 11] as u64,
+        first: high(b, o, hi32) + le_at(b, o + 26, 2),
+        size: le_at(b, o + 28, 4),
+        at_index: i as u64,
+        from_index: j as u64,
+    }
+}
+
+/// The attributes of a long-name entry, and of a volume label.
+#[total]
+fn is_long(a: u64) -> bool
+    ensures { result ≡ specs.is_long a }
+{
+    a % 16 == 15
+}
+
+#[total]
+fn is_label(a: u64) -> bool
+    ensures { result ≡ specs.is_label a }
+{
+    a / 8 % 2 == 1
+}
+
+/// Whether the scan stops at index `i`: no whole entry is left, or its first byte is 0.
+#[total]
+fn stop(b: &[u8], i: usize) -> bool
+    requires { 32 * i ≤ length b.now + 32 }
+    ensures { result ≡ (ltb (length b.now) (32 * i + 32) || eqb (specs.at b.now (32 * i)) 0) }
+{
+    b.len() < 32 * i + 32 || b[32 * i] == 0
+}
+
+/// Whether the entry at `o` is passed over: deleted, or the volume's label.
+#[total]
+fn skip(b: &[u8], o: usize) -> bool
+    requires { o + 32 ≤ length b.now }
+    ensures {
+        result ≡ (eqb (specs.at b.now o) 229 || (not (specs.is_long (specs.at b.now (o + 11)))
+          && specs.is_label (specs.at b.now (o + 11))))
+    }
+{
+    let a = b[o + 11] as u64;
+    b[o] == 229 || (!is_long(a) && is_label(a))
+}
+
+/// The entries of a directory's bytes.
+#[total]
+pub fn entries(b: &[u8], hi32: bool) -> Vec<Entry>
+    ensures { result ≡ specs.entries b.now hi32 }
+{
+    let mut out: Vec<Entry> = Vec::new();
+    let mut fuel = b.len() / 32 + 1;
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut r = Run::none();
+    while fuel > 0 {
+        fuel -= 1;
+        if stop(b, i) {
+            return out;
+        }
+        let o = 32 * i;
+        if skip(b, o) {
+            i += 1;
+            j = i;
+            r = Run::none();
+            continue;
+        }
+        if is_long(b[o + 11] as u64) {
+            r = add_part(&r, b, o);
+            i += 1;
+            continue;
+        }
+        out.push(entry_at(b, i, hi32, j, &r));
+        i += 1;
+        j = i;
+        r = Run::none();
+    }
+    out
+}
+
+/// Puts the UTF-8 bytes of the character `c` at the end of `out`.
+#[total]
+fn put_utf8(out: &mut Vec<u8>, c: u32)
+    ensures { out.new ≡ out.old ++ specs.utf8_of c }
+{
+    if c < 128 {
+        out.push(c as u8);
+        return;
+    }
+    if c < 2048 {
+        out.push((192 + c / 64) as u8);
+        out.push((128 + c % 64) as u8);
+        return;
+    }
+    if c < 65536 {
+        out.push((224 + c / 4096) as u8);
+        out.push((128 + c / 64 % 64) as u8);
+        out.push((128 + c % 64) as u8);
+        return;
+    }
+    out.push((240 + c / 262144 % 8) as u8);
+    out.push((128 + c / 4096 % 64) as u8);
+    out.push((128 + c / 64 % 64) as u8);
+    out.push((128 + c % 64) as u8);
+}
+
+/// A name as UTF-8.
+#[total]
+pub fn utf8(name: &[u32]) -> Vec<u8>
+    ensures { result ≡ specs.utf8 name.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        put_utf8(&mut out, name[i]);
+        i += 1;
+    }
+    out
+}
+
+/// An ASCII letter in upper case.
+#[total]
+fn up(c: u8) -> u8
+    ensures { result ≡ cond (leb 97 c && leb c 122) (c - 32) c }
+{
+    if 97 <= c && c <= 122 { c - 32 } else { c }
+}
+
+/// Whether two names are the same, ignoring the case of ASCII letters.
+#[total]
+fn same_upper(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes (specs.upper a.now) (specs.upper b.now) }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if up(a[i]) != up(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the part of a path names the entry: its long name or its short name.
+#[total]
+fn matches(e: &Entry, part: &[u8]) -> bool
+    ensures { result ≡ specs.matches e.now part.now }
+{
+    let long = utf8(&e.name);
+    if same_upper(&long, part) {
+        return true;
+    }
+    let short = utf8(&e.short_name);
+    same_upper(&short, part)
+}
+
+/// Whether the entry is "." or "..".
+#[total]
+fn is_dot(e: &Entry) -> bool
+    ensures { result ≡ specs.is_dot e.now }
+{
+    let n = e.short_name.len();
+    e.attrs / 16 % 2 == 1 && (n == 1 || n == 2) && e.short_name[0] == 46 && e.short_name[n - 1] == 46
+}
+
+/// The attributes, first cluster and size of the first entry that the part of a path names, passing over "." and
+/// "..".
+#[total]
+pub fn find(es: &[Entry], part: &[u8]) -> Result<(u64, u64, u64), Error>
+    ensures { result ≡ specs.brief (specs.find es.now part.now) }
+{
+    let mut i = 0;
+    while i < es.len() {
+        if !is_dot(&es[i]) && matches(&es[i], part) {
+            return Ok((es[i].attrs, es[i].first, es[i].size));
+        }
+        i += 1;
+    }
+    Err(Error::NotFound)
+}

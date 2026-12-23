@@ -1,0 +1,24 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! A proved function over the library: the first bytes of a file are those of the tree.
+
+use fatfs::{Entry, Error, FileSystem, MemDevice};
+
+ghost { from Rattle.fatfs.specs use file_bytes, min3 };
+ghost { from native.List use take };
+
+/// The first bytes of the file that an entry names, up to `n` and to the end of the first cluster. The contract
+/// follows from the theorem `read-in-tree` of the library: if the tree reads the file's bytes as `c`, they are the
+/// start of `c`.
+#[total]
+pub fn head(fs: &FileSystem<MemDevice>, e: &Entry, n: u64) -> Result<Vec<u8>, Error>
+    ensures {
+        (c : List ℕ) → file_bytes fs.now.0.data fs.now.1 e.now ≡ Ok c
+          → result ≡ Ok (take (min3 n e.now.size fs.now.1.cluster) c)
+    }
+{
+    let _cluster = fs.sane();
+    let mut f = e.to_file();
+    fs.read(&mut f, n)
+}

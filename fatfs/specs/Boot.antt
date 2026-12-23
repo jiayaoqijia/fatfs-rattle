@@ -1,0 +1,188 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the boot sector of a FAT volume says: the sizes of its sectors and clusters, where its table and its root
+-- directory are, and how many clusters it has; or why the bytes are no volume. The checks come in the order in which
+-- the reader makes them, and the numbers are exact: nothing wraps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.types use
+    ActiveFat, Boot, BootFault, ClusterSize, Clusters, Device, Error, FatCount, FatSize, Info, InfoSignature, Kind,
+    Reserved, RootEntries, SectorSize, Signature, Small, TotalSectors, Version, Backup, Io
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ---- Bytes
+
+-- Byte `i` of the device, and 0 past its end.
+abbrev pub at : List ℕ → ℕ → ℕ
+at bs i = get_or bs i 0
+
+-- The number in the `n` bytes from `i` on, the least significant byte first.
+unfoldable pub le : List ℕ → ℕ → ℕ → ℕ
+le bs i zero = 0
+le bs i (suc n) = le bs i n + at bs (i + n) * 256 ^ n
+
+-- ---- The volume
+
+pub record Geometry : Type 0 where
+  -- Bytes in a sector, and sectors in a cluster.
+  pub sector : ℕ
+  pub per_cluster : ℕ
+  pub cluster : ℕ
+  -- 12, 16 or 32: the bits of an entry of the table.
+  pub kind : ℕ
+  -- Where the table in use starts, in bytes.
+  pub fat_at : ℕ
+  -- FAT12 and FAT16: where the root directory is, and its size in bytes. FAT32: its first cluster.
+  pub root_at : ℕ
+  pub root_bytes : ℕ
+  pub root_cluster : ℕ
+  -- Where cluster 2 starts, in bytes, and the number of clusters: they are numbered from 2 to `clusters + 1`.
+  pub data_at : ℕ
+  pub clusters : ℕ
+  -- The number of sectors.
+  pub total : ℕ
+
+abbrev pub sector_size_ok : ℕ → Bool
+sector_size_ok b = eqb b 512 || eqb b 1024 || eqb b 2048 || eqb b 4096
+
+abbrev pub per_cluster_ok : ℕ → Bool
+per_cluster_ok c =
+  eqb c 1 || eqb c 2 || eqb c 4 || eqb c 8 || eqb c 16 || eqb c 32 || eqb c 64 || eqb c 128
+
+-- The kind of table that a number of clusters asks for.
+abbrev pub kind_of : ℕ → ℕ
+kind_of n = cond (ltb n 4085) 12 (cond (ltb n 65525) 16 32)
+
+-- The kind of table, as Linux decides it: FAT32 if the boot sector has the fields of FAT32, else FAT12 or FAT16 by
+-- the number of clusters.
+abbrev pub kind_by : Bool → ℕ → ℕ
+kind_by b n = cond b 32 (cond (ltb n 4085) 12 16)
+
+-- The fields of the boot sector, by their offsets.
+abbrev pub f_sector : List ℕ → ℕ
+f_sector bs = le bs 11 2
+abbrev pub f_per_cluster : List ℕ → ℕ
+f_per_cluster bs = at bs 13
+abbrev pub f_reserved : List ℕ → ℕ
+f_reserved bs = le bs 14 2
+abbrev pub f_fats : List ℕ → ℕ
+f_fats bs = at bs 16
+abbrev pub f_root_entries : List ℕ → ℕ
+f_root_entries bs = le bs 17 2
+abbrev pub f_total16 : List ℕ → ℕ
+f_total16 bs = le bs 19 2
+abbrev pub f_spf16 : List ℕ → ℕ
+f_spf16 bs = le bs 22 2
+abbrev pub f_total32 : List ℕ → ℕ
+f_total32 bs = le bs 32 4
+-- FAT32 has a table size of 0 here, and more fields after the common ones; other kinds read them as 0.
+abbrev pub is32 : List ℕ → Bool
+is32 bs = eqb (f_spf16 bs) 0
+abbrev pub f32 : List ℕ → ℕ → ℕ → ℕ
+f32 bs i n = cond (is32 bs) (le bs i n) 0
+abbrev pub f_spf : List ℕ → ℕ
+f_spf bs = cond (is32 bs) (le bs 36 4) (f_spf16 bs)
+abbrev pub f_flags : List ℕ → ℕ
+f_flags bs = f32 bs 40 2
+abbrev pub f_version : List ℕ → ℕ
+f_version bs = f32 bs 42 2
+abbrev pub f_root_cluster : List ℕ → ℕ
+f_root_cluster bs = f32 bs 44 4
+abbrev pub f_info : List ℕ → ℕ
+f_info bs = f32 bs 48 2
+abbrev pub f_backup : List ℕ → ℕ
+f_backup bs = f32 bs 50 2
+
+abbrev pub f_total : List ℕ → ℕ
+f_total bs = cond (eqb (f_total16 bs) 0) (f_total32 bs) (f_total16 bs)
+abbrev pub root_sectors : List ℕ → ℕ
+root_sectors bs = (f_root_entries bs * 32 + f_sector bs - 1) / f_sector bs
+abbrev pub first_data : List ℕ → ℕ
+first_data bs = f_reserved bs + f_fats bs * f_spf bs + root_sectors bs
+abbrev pub f_clusters : List ℕ → ℕ
+f_clusters bs = (f_total bs - first_data bs) / f_per_cluster bs
+-- The table in use: the first, unless bit 7 of the flags says that only the one in bits 0 to 3 is.
+abbrev pub active : List ℕ → ℕ
+active bs = cond (eqb (f_flags bs / 128 % 2) 0) 0 (f_flags bs % 16)
+
+abbrev pub geometry : List ℕ → Geometry
+geometry bs =
+  record {
+    sector = f_sector bs; per_cluster = f_per_cluster bs; cluster = f_sector bs * f_per_cluster bs;
+    kind = kind_by (is32 bs) (f_clusters bs); fat_at = (f_reserved bs + active bs * f_spf bs) * f_sector bs;
+    root_at = (f_reserved bs + f_fats bs * f_spf bs) * f_sector bs; root_bytes = f_root_entries bs * 32;
+    root_cluster = f_root_cluster bs; data_at = first_data bs * f_sector bs; clusters = f_clusters bs;
+    total = f_total bs }
+
+abbrev pub fault : BootFault → Result Geometry Error
+fault f = Err (Boot f)
+
+-- The checks of the boot sector `bs`, on a device of `size` bytes.
+abbrev pub checks : List ℕ → ℕ → Result Geometry Error
+checks bs size =
+  cond (not (eqb (at bs 510) 85 && eqb (at bs 511) 170)) (fault Signature) (
+  cond (not (sector_size_ok (f_sector bs))) (fault SectorSize) (
+  cond (not (per_cluster_ok (f_per_cluster bs))) (fault ClusterSize) (
+  cond (eqb (f_reserved bs) 0) (fault Reserved) (
+  cond (eqb (f_fats bs) 0) (fault FatCount) (
+  cond (is32 bs && not (eqb (f_root_entries bs) 0)) (fault RootEntries) (
+  cond (not (is32 bs) && eqb (f_root_entries bs) 0) (fault RootEntries) (
+  cond (is32 bs && not (eqb (f_total16 bs) 0)) (fault TotalSectors) (
+  cond (cond (eqb (f_total16 bs) 0) (eqb (f_total32 bs) 0) (not (eqb (f_total32 bs) 0))) (fault TotalSectors) (
+  cond (is32 bs && eqb (f_spf bs) 0) (fault FatSize) (
+  cond (not (eqb (f_version bs) 0)) (fault Version) (
+  cond (leb (f_total bs) (first_data bs)) (fault Small) (
+  cond (is32 bs && leb (f_reserved bs) (f_backup bs)) (fault Backup) (
+  cond (is32 bs && leb (f_reserved bs) (f_info bs)) (fault Info) (
+  cond (not (is32 bs) && leb 65525 (f_clusters bs)) (fault Kind) (
+  cond (is32 bs && ltb 268435445 (f_clusters bs)) (fault Clusters) (
+  cond (leb (f_fats bs) (active bs)) (fault ActiveFat) (
+  cond (ltb size (f_total bs * f_sector bs)) (fault Device) (
+  Ok (geometry bs)))))))))))))))))))
+
+-- FAT32 keeps a sector of hints, whose three signatures must be there.
+abbrev pub info_ok : List ℕ → Bool
+info_ok s = eqb (le s 0 4) 1096897106 && eqb (le s 484 4) 1631679090 && eqb (le s 508 4) 2857697280
+
+-- The volume on a device: its first 512 bytes are the boot sector, and a device of fewer holds none.
+abbrev pub volume : List ℕ → Result Geometry Error
+volume dev =
+  cond (ltb (length dev) 512) (fault Device) (
+    let bs : List ℕ = take 512 dev in
+    elim (checks bs (length dev)) [
+      Err e ↦ Err e
+    | Ok g ↦
+        cond (is32 bs && not (info_ok (take 512 (drop (f_info bs * f_sector bs) dev)))) (fault InfoSignature) (Ok g) ])
+
+-- ---- What follows from a boot sector that passes its checks
+
+abbrev pub kind_ok : ℕ → Bool
+kind_ok k = eqb k 12 || eqb k 16 || eqb k 32
+
+-- The sizes are those of the format, the numbers are small, and the table, the root and the data lie in the volume,
+-- which lies in the device of `size` bytes.
+abbrev pub Sane : Geometry → ℕ → Type 0
+Sane g size =
+  (512 ≤ g.sector) × (g.sector ≤ 4096) × (1 ≤ g.per_cluster) × (g.per_cluster ≤ 128)
+  × (g.cluster ≡ g.sector * g.per_cluster) × (kind_ok g.kind ≡ true) × (eqb g.kind 32 ≡ false → g.clusters < 65525)
+  × (g.fat_at ≤ g.root_at) × (g.root_at + g.root_bytes ≤ g.data_at) × (g.root_bytes < 2 ^ 21) × (g.data_at < 2 ^ 44)
+  × (g.root_cluster < 2 ^ 32) × (g.clusters ≤ 268435445) × (g.total < 2 ^ 32) × (g.total * g.sector ≤ size)
+  × (g.data_at + g.clusters * g.cluster ≤ g.total * g.sector) × (eqb g.kind 32 ≡ true → g.clusters ≤ 268435445)
+
+-- ---- Reads
+
+-- What a read of `n` bytes from `off` gives: those bytes, or an error from a device that may fail.
+abbrev pub ReadAt : List ℕ → Bool → ℕ → ℕ → Result ⊤ Error → List ℕ → Type 0
+ReadAt b faulty off n (Ok _) v = v ≡ take n (drop off b)
+ReadAt b faulty off n (Err e) v = (faulty ≡ true) × (e ≡ Io)
+
+-- What a function that reads gives: what the definition says, or an error from a device that may fail.
+abbrev pub Got : {A : Type 0} → Bool → Result A Error → Result A Error → Type 0
+Got faulty r spec = (r ≡ spec) ⊎ ((faulty ≡ true) × (r ≡ Err Io))

@@ -1,0 +1,194 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod Reads ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, not, take, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.needs use
+    boot-le_at-loop-k-preserved-goal, boot-le_at-returns-goal, impl-Device-for-MemDevice-read_at-loop-i-preserved-goal,
+    impl-Device-for-MemDevice-read_at-returns-goal, table-read_le-loop-j-preserved-goal, table-read_le-returns-goal,
+    table-read_le-returns-then-off-size-goal, table-read_le-loop-j-init-goal
+from Rattle.fatfs.crate.proofs.Basics use elem-at
+from Rattle.fatfs.specs.Boot use ReadAt, le
+from native.List use ext_get_or, replicate, set, get_elem?, get_or, get_or-drop, get_or-set-ne, get_or-set_same, get_or-take, length-drop,
+    length-take, lengths, elements
+from native.Nat use pow-suc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub p256 : (d : ℕ) → d ≤ 7 → 256 ^ d ≤ 72057594037927936
+p256 zero h = omega
+p256 (suc zero) h = omega
+p256 (suc (suc zero)) h = omega
+p256 (suc (suc (suc zero))) h = omega
+p256 (suc (suc (suc (suc zero)))) h = omega
+p256 (suc (suc (suc (suc (suc zero))))) h = omega
+p256 (suc (suc (suc (suc (suc (suc zero)))))) h = omega
+p256 (suc (suc (suc (suc (suc (suc (suc zero))))))) h = omega
+p256 (suc (suc (suc (suc (suc (suc (suc (suc d)))))))) h = absurd (omega h)
+
+pub le-suc : (bs : List ℕ) (i n : ℕ) → le bs i (suc n) ≡ le bs i n + get_or bs (i + n) 0 * 256 ^ n
+unfolding le
+le-suc bs i n = refl
+
+pub le-zero : (bs : List ℕ) (i : ℕ) → le bs i 0 ≡ 0
+unfolding le
+le-zero bs i = refl
+
+pub boot-le_at-loop-k-preserved {𝓁} : boot-le_at-loop-k-preserved-goal {𝓁}
+boot-le_at-loop-k-preserved known =
+  let I = known.loop-k.invariant in
+  let k : ℕ = known.loop-k.k in
+  let k2 : ℕ = known.k.result in
+  let v : ℕ = known.loop-k.v in
+  let e : ℕ = known.element-b.value in
+  let ek : k ≡ suc k2 = omega (known.loop-k-test.is, known.k.is) in
+  let b : List ℕ = known.args.b.now in
+  let i : ℕ = known.args.i in
+  let n : ℕ = known.args.n in
+  let ee : get_or b (i + k2) 0 ≡ e = elem-at b (i + k2) e known.element-b.is in
+  let P : ℕ = 256 ^ k2 in
+  let pk : 256 ^ k ≡ P * 256 = ap (λ x. 256 ^ x) ek ∙ pow-suc 256 k2 in
+  let lk : le b i k ≡ le b i k2 + e * P = ap (le b i) ek ∙ le-suc b i k2 ∙ ap (λ x. le b i k2 + x * P) ee in
+  let dn : n - k2 ≡ suc (n - k) = omega (I.0, ek) in
+  let pd : 256 ^ (n - k2) ≡ 256 ^ (n - k) * 256 = ap (λ x. 256 ^ x) dn ∙ pow-suc 256 (n - k) in
+  let vr : known.v.result ≡ v * 256 + e = known.v.is in
+  let eq : known.v.result * P + le b i k2 ≡ le b i n =
+    grind (vr, I.2, pk, lk) in
+  let lt : known.v.result < 256 ^ (n - k2) = grind (vr, I.1, pd, known.ranges-b.value) in
+  (omega (I.0, ek), lt, eq)
+
+pub boot-le_at-returns {𝓁} : boot-le_at-returns-goal {𝓁}
+boot-le_at-returns known =
+  let I = known.loop-k.invariant in
+  let z : known.loop-k.k ≡ 0 = omega known.loop-k-test.is in
+  let e0 : known.loop-k.v * 256 ^ known.loop-k.k + le known.args.b.now known.args.i known.loop-k.k ≡ known.loop-k.v =
+    rw (z, le-zero known.args.b.now known.args.i) (omega) in
+  sym e0 ∙ I.2
+
+pub impl-Device-for-MemDevice-read_at-loop-i-preserved {𝓁} : impl-Device-for-MemDevice-read_at-loop-i-preserved-goal {𝓁}
+impl-Device-for-MemDevice-read_at-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let buf : List ℕ = known.loop-i.buf in
+  let i : ℕ = known.loop-i.i in
+  let o : ℕ = known.o.result in
+  let d : List ℕ = known.args.self.now.data in
+  let v : ℕ = known.element-value.value in
+  let ed : known.deref-buf.result.now ≡ d = known.deref-buf.ensures.value in
+  let ev : get_or d (o + i) 0 ≡ v = elem-at d (o + i) v (subst (λ x. get_elem? x (o + i) ≡ Some v) ed known.element-value.is) in
+  let li : i < length buf = omega (known.loop-i-test.is, known.len.ensures.value) in
+  ( grind (lengths, known.i.is, li)
+  , λ j lj.
+      let c : (j < i) ⊎ (j ≡ i) = omega (lj, known.i.is) in
+      elim c [
+        inl p ↦ get_or-set-ne buf i j v 0 (λ q. absurd (omega (p, q))) ∙ I.1 j p
+      | inr p ↦ rw p (get_or-set_same buf i v 0 li ∙ sym ev) ] )
+
+pub impl-Device-for-MemDevice-read_at-returns {𝓁} : impl-Device-for-MemDevice-read_at-returns-goal {𝓁}
+impl-Device-for-MemDevice-read_at-returns known =
+  let I = known.loop-i.invariant in
+  let buf : List ℕ = known.loop-i.buf in
+  let n : ℕ = length known.args.buf.old in
+  let o : ℕ = known.args.off in
+  let d : List ℕ = known.args.self.now.data in
+  let eb : known.args.buf.new ≡ buf = known.end-buf in
+  let ln : length buf ≡ n = known.loop-i.buf-keeps_length in
+  let li : n ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, ln) in
+  let rq : o + n ≤ length d = known.requires in
+  let eq : buf ≡ take n (drop o d) =
+    ext_get_or 0 buf (take n (drop o d)) (grind (lengths, ln, rq))
+      (λ j lj. I.1 j (omega (lj, ln, li)) ∙ ap (λ x. get_or d x 0) (omega known.o.is)
+        ∙ sym (get_or-take n (drop o d) j 0 (omega (lj, ln)) ∙ get_or-drop o d j 0)) in
+  record { value = ap length eb ∙ ln; unnamed-2 = eb ∙ eq }
+
+pub get_or-past : (l : List ℕ) (i : ℕ) → length l ≤ i → get_or l i 0 ≡ 0
+get_or-past [] i h = refl
+get_or-past (x ∷ xs) zero h = absurd (omega h)
+get_or-past (x ∷ xs) (suc i) h = get_or-past xs i (omega h)
+
+-- `le` reads only the bytes in its range.
+pub le-ext : (a b : List ℕ) (i k n : ℕ) → ((j : ℕ) → j < n → get_or a (i + j) 0 ≡ get_or b (k + j) 0) → le a i n ≡ le b k n
+le-ext a b i k zero h = le-zero a i ∙ sym (le-zero b k)
+le-ext a b i k (suc n) h =
+  le-suc a i n ∙ ap (λ x. x + get_or a (i + n) 0 * 256 ^ n) (le-ext a b i k n (λ j l. h j (omega l)))
+    ∙ ap (λ y. le b k n + y * 256 ^ n) (h n (omega)) ∙ sym (le-suc b k n)
+
+-- A read of the slice from `off` gives what `get_or` reads there.
+pub read-get : (bs v : List ℕ) (off n j : ℕ) → v ≡ take n (drop off bs) → j < n → get_or v j 0 ≡ get_or bs (off + j) 0
+read-get bs v off n j e l = ap (λ x. get_or x j 0) e ∙ get_or-take n (drop off bs) j 0 l ∙ get_or-drop off bs j 0
+
+pub table-read_le-returns-then-off-size {𝓁} : table-read_le-returns-then-off-size-goal {𝓁}
+table-read_le-returns-then-off-size generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.now in
+  let t : List ℕ = known.borrow-read_at.new in
+  let r0 : t ≡ take (length (replicate {A = ℕ} 4 0)) (drop known.args.off bs) =
+    subst (λ x. ReadAt bs (generics.D-Device.faulty known.args.dev.now) known.args.off (length (replicate {A = ℕ} 4 0)) x t) known.in-Ok.is
+      known.read_at.ensures.unnamed-2 in
+  let l4 : length (replicate {A = ℕ} 4 0) ≡ 4 = grind (lengths) in
+  let r : t ≡ take 4 (drop known.args.off bs) = r0 ∙ ap (λ m. take m (drop known.args.off bs)) l4 in
+  let n4 : known.args.n ≤ 4 = known.requires.0 in
+  inl (ap Ok (known.le_at.ensures.value
+    ∙ le-ext t bs 0 known.args.off known.args.n (λ j l.
+        let z : 0 + j ≡ j = omega in ap (λ x. get_or t x 0) z ∙ read-get bs t known.args.off 4 j r (omega (l, n4)))))
+
+pub table-read_le-loop-j-preserved {𝓁} : table-read_le-loop-j-preserved-goal {𝓁}
+table-read_le-loop-j-preserved generics known =
+  let I = known.loop-j.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.now in
+  let t : List ℕ = known.loop-j.t in
+  let j : ℕ = known.loop-j.j in
+  let off : ℕ = known.args.off in
+  let lj : j < 4 = known.loop-j-test.is in
+  let ej : known.j.result ≡ suc j = omega known.j.is in
+  let size : known.size-size.result ≡ length bs = known.size-size.ensures.value in
+  elim known.if-off-size-2.branch [
+    inl way ↦
+      let one : List ℕ = way.borrow-read_at-then-off-size.new in
+      let r : one ≡ take 1 (drop (off + j) bs) =
+        subst (λ x. ReadAt bs (generics.D-Device.faulty known.args.dev.now) (off + j) 1 x one) way.in-Ok-read_at.is
+          way.read_at-then-off-size.ensures.unnamed-2 in
+      let v : ℕ = way.element-one.value in
+      let ev : get_or one 0 0 ≡ v = elem-at one 0 v way.element-one.is in
+      let eb : v ≡ get_or bs (off + j) 0 = sym ev ∙ read-get bs one (off + j) 1 0 r (omega) ∙ ap (λ x. get_or bs x 0) (omega) in
+      let T : List ℕ = known.if-off-size-2.t in
+      let et : T ≡ set t j v = way.t-is in
+      let lt : j < length t = omega (I.1, lj) in
+      ( omega (ej, lj), subst (λ x. length x ≡ 4) (sym et) (grind (lengths, I.1)), I.2
+      , (λ k lk. let c : (k < j) ⊎ (k ≡ j) = omega (lk, ej) in
+          elim c [
+            inl p ↦ ap (λ x. get_or x k 0) et ∙ get_or-set-ne t j k v 0 (λ q. absurd (omega (p, q))) ∙ I.3 k p
+          | inr p ↦ ap (λ x. get_or x k 0) et ∙ rw p (get_or-set_same t j v 0 lt ∙ eb) ])
+      , λ k lk. ap (λ x. get_or x k 0) et ∙ get_or-set-ne t j k v 0 (λ q. absurd (omega (lk, ej, q))) ∙ I.4 k (omega (lk, ej)) )
+  | inr way ↦
+      let T : List ℕ = known.if-off-size-2.t in
+      let et : T ≡ t = way.t-is in
+      let past : length bs ≤ off + j = omega (way.if-off-size-2.is, size) in
+      ( omega (ej, lj), subst (λ x. length x ≡ 4) (sym et) I.1, I.2
+      , (λ k lk. let c : (k < j) ⊎ (k ≡ j) = omega (lk, ej) in
+          elim c [
+            inl p ↦ ap (λ x. get_or x k 0) et ∙ I.3 k p
+          | inr p ↦ ap (λ x. get_or x k 0) et ∙ I.4 k (omega p) ∙ sym (get_or-past bs (off + k) (omega (p, past))) ])
+      , λ k lk. ap (λ x. get_or x k 0) et ∙ I.4 k (omega (lk, ej)) ) ]
+
+pub table-read_le-returns {𝓁} : table-read_le-returns-goal {𝓁}
+table-read_le-returns generics known =
+  let I = known.loop-j.invariant in
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.now in
+  let j4 : known.loop-j.j ≡ 4 = omega (known.loop-j-test.is, I.0) in
+  let n4 : known.args.n ≤ 4 = known.requires.0 in
+  inl (ap Ok (known.le_at-2.ensures.value
+    ∙ le-ext known.loop-j.t bs 0 known.args.off known.args.n (λ j l.
+        let z : 0 + j ≡ j = omega in ap (λ x. get_or known.loop-j.t x 0) z ∙ I.3 j (omega (l, n4, j4)))))
+
+pub rep0 : (n k : ℕ) → get_or (replicate {A = ℕ} n 0) k 0 ≡ 0
+unfolding replicate
+rep0 zero k = refl
+rep0 (suc n) zero = refl
+rep0 (suc n) (suc k) = rep0 n k
+
+pub table-read_le-loop-j-init {𝓁} : table-read_le-loop-j-init-goal {𝓁}
+table-read_le-loop-j-init generics known =
+  (omega, grind (lengths), known.requires.1, (λ k l. absurd (omega l)), λ k l. rep0 4 k)

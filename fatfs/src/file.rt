@@ -1,0 +1,176 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Files: the cluster at a position, kept from one read to the next, and the bytes there.
+
+use crate::read::read_bytes;
+use crate::table::step;
+use crate::{Device, Error, FileSystem, Geometry};
+use std::marker::Model;
+
+ghost { from native.List use drop, take };
+
+/// An open file: its first cluster, size and position, and the cluster that it is at.
+#[derive(Clone, Drop)]
+pub struct File {
+    first: u64,
+    size: u64,
+    pos: u64,
+    known: bool,
+    at: u64,
+    cur: u64,
+}
+
+impl Model for File {
+    ghost Value = { specs.File };
+    ghost File = {
+        λ first size pos known at cur.
+          record { first = first; size = size; pos = pos; known = known; at = at; cur = cur }
+    };
+}
+
+/// Whether `n` is the number of a cluster of the volume.
+#[total]
+fn in_volume(g: &Geometry, n: u64) -> bool
+    ensures { result ≡ specs.in_volume g.now n }
+{
+    2 <= n && n - 2 < g.clusters
+}
+
+/// The least of three numbers.
+#[total]
+fn min3(a: u64, b: u64, c: u64) -> u64
+    ensures { result ≡ specs.min3 a b c }
+{
+    if a <= b {
+        if a <= c { a } else { c }
+    } else {
+        if b <= c { b } else { c }
+    }
+}
+
+/// A file at the start of the chain from `first`, `size` bytes long.
+#[total]
+pub fn start(first: u64, size: u64) -> File
+    ensures { result ≡ specs.start first size }
+{
+    File { first, size, pos: 0, known: false, at: 0, cur: 0 }
+}
+
+/// Whether the search for the cluster at index `k` starts from the first cluster.
+#[total]
+fn restarts(f: &File, k: u64) -> bool
+    ensures { result ≡ (not f.now.known || ltb k f.now.at) }
+{
+    if !f.known {
+        return true;
+    }
+    k < f.at
+}
+
+/// The cluster at index `k` of the file's chain. It starts from the cluster the file keeps if that is not past `k`,
+/// else from the first, and keeps the cluster it ends at.
+#[total]
+fn locate<D: Device>(fs: &FileSystem<D>, f: &mut File, k: u64) -> Result<u64, Error>
+    requires { specs.Tracks (D-Device.bytes fs.now.0) fs.now.1 f.old }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.cluster_at (D-Device.bytes fs.now.0) fs.now.1 f.old.first k) }
+    ensures kept { specs.Tracks (D-Device.bytes fs.now.0) fs.now.1 f.new }
+    ensures same { (f.new.first ≡ f.old.first) × (f.new.size ≡ f.old.size) × (f.new.pos ≡ f.old.pos) }
+{
+    if restarts(f, k) {
+        if !in_volume(&fs.g, f.first) {
+            return Err(Error::Chain(f.first));
+        }
+        f.known = true;
+        f.at = 0;
+        f.cur = f.first;
+    }
+    'walk: while f.at < k {
+        match step(fs, f.cur) {
+            Err(e) => return Err(e),
+            Ok(None) => return Err(Error::Short(f.cur)),
+            Ok(Some(m)) => {
+                f.cur = m;
+                f.at += 1;
+            }
+        }
+    }
+    Ok(f.cur)
+}
+
+/// The `k` bytes from `off` in cluster `c`.
+#[total]
+fn read_part<D: Device>(fs: &FileSystem<D>, c: u64, off: u64, k: u64) -> Result<Vec<u8>, Error>
+    requires { (specs.in_volume fs.now.1 c ≡ true) × (off + k ≤ fs.now.1.cluster) }
+    ensures {
+        specs.Got (D-Device.faulty fs.now.0) result
+          (Ok (take k (drop off (specs.cluster_bytes (D-Device.bytes fs.now.0) fs.now.1 c))))
+    }
+    ensures len { (b : List ℕ) → result ≡ Ok b → length b ≡ k }
+{
+    read_bytes(fs, fs.g.data_at + (c - 2) * fs.g.cluster + off, k as usize)
+}
+
+/// Reads at the file's position, into room for `n` bytes: the bytes up to the end of the file, of the room, or of the
+/// cluster, whichever comes first. The position moves past them.
+#[total]
+pub fn read<D: Device>(fs: &FileSystem<D>, f: &mut File, n: u64) -> Result<Vec<u8>, Error>
+    requires { specs.Tracks (D-Device.bytes fs.now.0) fs.now.1 f.old }
+    ensures {
+        specs.Got (D-Device.faulty fs.now.0) result
+          (specs.read_file (D-Device.bytes fs.now.0) fs.now.1 f.old.first f.old.size f.old.pos n)
+    }
+    ensures kept { specs.Tracks (D-Device.bytes fs.now.0) fs.now.1 f.new }
+    ensures moved {
+        (f.new.first ≡ f.old.first) × (f.new.size ≡ f.old.size)
+        × (f.new.pos ≡ f.old.pos + elim result [ Err e ↦ 0 | Ok b ↦ length b ])
+    }
+{
+    let cl = fs.g.cluster;
+    let off = f.pos % cl;
+    let left = if f.pos < f.size { f.size - f.pos } else { 0 };
+    let k = min3(n, left, cl - off);
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    let c = match locate(fs, f, f.pos / cl) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    let b = match read_part(fs, c, off, k) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    f.pos += k;
+    Ok(b)
+}
+
+impl File {
+    /// Moves to `pos`, or to the end if `pos` is past it, and gives the new position. The kept cluster stays, and a
+    /// read after a move back starts from the first cluster again.
+    #[total]
+    pub fn seek(&mut self, pos: u64) -> u64
+        ensures { result ≡ min pos self.old.size }
+        ensures moved { self.new ≡ record self.old { pos = min pos self.old.size } }
+        ensures kept { (bs : List ℕ) (g : specs.Geometry) → specs.Tracks bs g self.old → specs.Tracks bs g self.new }
+    {
+        self.pos = if pos < self.size { pos } else { self.size };
+        self.pos
+    }
+
+    /// The position.
+    #[total]
+    pub fn position(&self) -> u64
+        ensures { result ≡ self.now.pos }
+    {
+        self.pos
+    }
+
+    /// The size in bytes.
+    #[total]
+    pub fn len(&self) -> u64
+        ensures { result ≡ self.now.size }
+    {
+        self.size
+    }
+}

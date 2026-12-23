@@ -1,0 +1,69 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, false, true, drop, eqb, leb, length, ltb, refl, take, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.fatfs.specs.Entries use first5, lower, oem
+from Rattle.fatfs.specs.Boot use Geometry
+from Rattle.fatfs.specs.Table use bytes_of, cluster_bytes
+from native.List use get_elem?, get_or
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+
+-- An element that a slice gives is the byte that `get_or` reads there.
+pub elem-at : (l : List ℕ) (n v : ℕ) → get_elem? l n ≡ Some v → get_or l n 0 ≡ v
+elem-at [] n v e = absurd (cc e)
+elem-at (x ∷ xs) zero v e = cc e
+elem-at (x ∷ xs) (suc n) v e = elem-at xs n v e
+
+pub lower-snoc : (xs : List ℕ) (c : ℕ) → lower (xs ++ (c ∷ [])) ≡ lower xs ++ (cond (leb 65 c && leb c 90) (c + 32) c ∷ [])
+unfolding lower
+lower-snoc [] c = refl
+lower-snoc (x ∷ xs) c = ap (λ t. cond (leb 65 x && leb x 90) (x + 32) x ∷ t) (lower-snoc xs c)
+
+pub oem-length : (l : List ℕ) → length (oem l) ≡ length l
+unfolding oem
+oem-length [] = refl
+oem-length (x ∷ xs) = ap suc (oem-length xs)
+
+pub oem-get : (l : List ℕ) (i : ℕ) → get_or (oem l) i 0 ≡ cond (ltb (get_or l i 0) 128) (get_or l i 0) 65533
+unfolding oem
+oem-get [] i = refl
+oem-get (x ∷ xs) zero = refl
+oem-get (x ∷ xs) (suc i) = oem-get xs i
+
+pub first5-length : (l : List ℕ) → length (first5 l) ≡ length l
+first5-length [] = refl
+first5-length (x ∷ xs) = refl
+
+pub first5-get : (l : List ℕ) (i : ℕ) → get_or (first5 l) i 0 ≡ cond (eqb i 0 && eqb (get_or l i 0) 5) 229 (get_or l i 0)
+first5-get [] i = grind
+first5-get (x ∷ xs) zero = grind
+first5-get (x ∷ xs) (suc i) = grind
+
+-- An element of a list from `o` on is the element `o` places further.
+pub at-drop : (l : List ℕ) (o i : ℕ) → get_elem? (drop o l) i ≡ get_elem? l (o + i)
+at-drop l zero i = let e : i ≡ zero + i = omega in ap (λ k. get_elem? l k) e
+at-drop [] (suc o) i = refl
+at-drop (x ∷ xs) (suc o) i =
+  let e : suc (o + i) ≡ suc o + i = omega in at-drop xs o i ∙ ap (λ k. get_elem? (x ∷ xs) k) e
+
+pub lower-nil : lower [] ≡ []
+unfolding lower
+lower-nil = refl
+
+pub cond-same : (c : Bool) (x : List ℕ) → cond c x x ≡ x
+cond-same true x = refl
+cond-same false x = refl
+
+pub bytes_of-nil : (bs : List ℕ) (g : Geometry) → bytes_of bs g [] ≡ []
+unfolding bytes_of
+bytes_of-nil bs g = refl
+
+pub bytes_of-snoc : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (c : ℕ)
+  → bytes_of bs g (cs ++ (c ∷ [])) ≡ bytes_of bs g cs ++ cluster_bytes bs g c
+unfolding bytes_of
+bytes_of-snoc bs g [] c = append-nil (cluster_bytes bs g c) ∙ refl
+bytes_of-snoc bs g (x ∷ xs) c =
+  ap (λ t. cluster_bytes bs g x ++ t) (bytes_of-snoc bs g xs c) ∙ sym (append_assoc (cluster_bytes bs g x) (bytes_of bs g xs) (cluster_bytes bs g c))

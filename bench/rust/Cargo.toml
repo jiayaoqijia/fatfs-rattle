@@ -1,0 +1,10 @@
+# The benchmark with the Rust crate, for comparison.
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+fatfs = { version = "=0.3.6", default-features = false, features = ["std", "alloc"] }

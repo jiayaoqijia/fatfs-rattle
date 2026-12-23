@@ -1,0 +1,192 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.given use boot-le_at-given, impl-Device-for-MemDevice-read_at-given, table-read_le-given, table-chain-given, dir-trimmed-given,
+    dir-put_part-given, dir-oem_first5-given, dir-checksum-given, dir-zeros-given, dir-put_units-given,
+    dir-unpadded-given, dir-utf16-given, dir-copy_bytes-given, dir-entries-given,
+    read-zero_bytes-given, read-append-given, read-read_clusters-given,
+    dir-utf8-given, dir-same_upper-given, dir-find-given, read-parts-given, read-walk-given, file-locate-given, table-free_clusters-given
+from native.List use get_or, replicate
+from Rattle.fatfs.specs.Boot use le
+from Rattle.fatfs.specs.Table use bytes_of, chain, chain_to_end, prepend
+from Rattle.fatfs.specs.Table use free_count, in_volume
+from Rattle.fatfs.specs.Read use along, find, parts, parts_from, same_bytes, utf8, walk
+from Rattle.fatfs.specs.Tree use upper
+from Rattle.fatfs.specs.Entries use entries, first5, keep_upto, lower, oem, scan, sum_from, units, utf16, utf16_from
+
+abbrev pub boot-le_at {𝓁} : boot-le_at-given {𝓁, _}
+boot-le_at = record {
+  loop-k = λ now. (now.k ≤ now.n) × (now.v < 256 ^ (now.n - now.k)) × (now.v * 256 ^ now.k + le now.b.now now.i now.k ≡ le now.b.now now.i now.n);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub impl-Device-for-MemDevice-read_at {𝓁} : impl-Device-for-MemDevice-read_at-given {𝓁, _}
+impl-Device-for-MemDevice-read_at = record {
+  loop-i = λ now. (now.i ≤ length now.buf.old)
+    × ((j : ℕ) → j < now.i → get_or now.buf.old j 0 ≡ get_or now.self.now.data (now.o + j) 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub table-read_le {𝓁} : (g : _) → table-read_le-given {𝓁, _} g
+table-read_le g = record {
+  loop-j = λ now. (now.j ≤ 4) × (length now.t ≡ 4) × (now.off < 2 ^ 60)
+    × ((k : ℕ) → k < now.j → get_or now.t k 0 ≡ get_or (g.D-Device.bytes now.dev.now) (now.off + k) 0)
+    × ((k : ℕ) → now.j ≤ k → get_or now.t k 0 ≡ 0);
+  loop-j-measure = λ now. 4 - now.j;
+}
+
+abbrev pub table-chain {𝓁} : (g : _) → table-chain-given {𝓁, _} g
+table-chain g = record {
+  loop-fuel = λ now. (2 ≤ now.cur) × (now.cur < now.fs.now.1.clusters + 2) × (length now.out + now.fuel ≡ now.fs.now.1.clusters)
+    × (prepend now.out (chain_to_end (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.cur now.fuel)
+       ≡ chain (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.args.n);
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub dir-trimmed {𝓁} : dir-trimmed-given {𝓁, _}
+dir-trimmed = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.last ≤ now.i)
+    × (keep_upto (λ c. eqb c 32) (drop now.i (take now.n (drop now.from now.b.now))) now.i now.last
+       ≡ keep_upto (λ c. eqb c 32) (take now.n (drop now.from now.b.now)) 0 0);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub dir-put_part {𝓁} : dir-put_part-given {𝓁, _}
+dir-put_part = record {
+  loop-i = λ now. (now.i ≤ now.k) × (length now.out.old ≡ length now.args.out.old + now.i)
+    × (now.out.old ≡ now.args.out.old ++ cond now.low (lower (take now.i (drop now.from now.b.now)))
+        (take now.i (drop now.from now.b.now)));
+  loop-i-measure = λ now. now.k - now.i;
+}
+
+abbrev pub dir-oem_first5 {𝓁} : dir-oem_first5-given {𝓁, _}
+dir-oem_first5 = record {
+  loop-i = λ now. (now.i ≤ length now.full.now) × (now.out ≡ take now.i (oem (first5 now.full.now)));
+  loop-i-measure = λ now. length now.full - now.i;
+}
+
+abbrev pub dir-checksum {𝓁} : dir-checksum-given {𝓁, _}
+dir-checksum = record {
+  loop-i = λ now. (now.i ≤ 11) × (now.s < 256)
+    × (sum_from (drop now.i (take 11 (drop now.o now.b.now))) now.s ≡ sum_from (take 11 (drop now.o now.b.now)) 0);
+  loop-i-measure = λ now. 11 - now.i;
+}
+
+abbrev pub dir-zeros {𝓁} : dir-zeros-given {𝓁, _}
+dir-zeros = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.out ≡ replicate now.i 0);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub dir-put_units {𝓁} : dir-put_units-given {𝓁, _}
+dir-put_units = record {
+  loop-k = λ now. (now.k ≤ now.a) × (now.k ≤ length now.buf.now) × (now.out ≡ take now.k now.buf.now)
+    × (now.len ≡ length now.buf.now);
+  loop-k-measure = λ now. now.a - now.k;
+  loop-m = λ now. (now.len ≡ length now.buf.now) × (now.s ≤ now.m) × ((now.m ≤ length now.buf.now) ⊎ (now.m ≡ now.s))
+    × (now.out ≡ take now.a now.buf.now ++ units now.b.now now.o ++ take (now.m - now.s) (drop now.s now.buf.now));
+  loop-m-measure = λ now. length now.buf - now.m;
+}
+
+abbrev pub dir-unpadded {𝓁} : dir-unpadded-given {𝓁, _}
+dir-unpadded = record {
+  loop-i = λ now. (now.i ≤ length now.buf.now) × (now.last ≤ now.i)
+    × (keep_upto (λ c. eqb c 0 || eqb c 65535) (drop now.i now.buf.now) now.i now.last
+       ≡ keep_upto (λ c. eqb c 0 || eqb c 65535) now.buf.now 0 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub dir-utf16 {𝓁} : dir-utf16-given {𝓁, _}
+dir-utf16 = record {
+  loop-fuel = λ now. (now.i ≤ now.n) × (length now.out + now.fuel ≡ now.n)
+    × (now.out ++ utf16_from (take now.n now.us.now) now.i now.fuel ≡ utf16 (take now.n now.us.now));
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub dir-copy_bytes {𝓁} : dir-copy_bytes-given {𝓁, _}
+dir-copy_bytes = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.out ≡ take now.i (drop now.o now.b.now));
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub dir-entries {𝓁} : dir-entries-given {𝓁, _}
+dir-entries = record {
+  loop-fuel = λ now. (now.i + now.fuel ≡ length now.b.now / 32 + 1) × (now.j ≤ now.i) × (length now.r.buf ≤ 416)
+    × (length now.out ≤ now.i)
+    × (now.out ++ scan now.b.now now.hi32 now.i now.j now.r now.fuel ≡ entries now.b.now now.hi32);
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub read-zero_bytes {𝓁} : read-zero_bytes-given {𝓁, _}
+read-zero_bytes = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.out ≡ replicate now.i 0);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub read-append {𝓁} : read-append-given {𝓁, _}
+read-append = record {
+  loop-j = λ now. (now.j ≤ length now.b.now) × (now.out.old ≡ now.args.out.old ++ take now.j now.b.now);
+  loop-j-measure = λ now. length now.b - now.j;
+}
+
+abbrev pub read-read_clusters {𝓁} : (g : _) → read-read_clusters-given {𝓁, _} g
+read-read_clusters g = record {
+  loop-i = λ now. (now.i ≤ length now.cs.now)
+    × (now.out ≡ bytes_of (g.D-Device.bytes now.fs.now.0) now.fs.now.1 (take now.i now.cs.now));
+  loop-i-measure = λ now. length now.cs - now.i;
+}
+
+abbrev pub dir-utf8 {𝓁} : dir-utf8-given {𝓁, _}
+dir-utf8 = record {
+  loop-i = λ now. (now.i ≤ length now.name.now) × (now.out ≡ utf8 (take now.i now.name.now));
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub dir-same_upper {𝓁} : dir-same_upper-given {𝓁, _}
+dir-same_upper = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now)
+    × (same_bytes (upper now.a.now) (upper now.b.now)
+       ≡ same_bytes (upper (drop now.i now.a.now)) (upper (drop now.i now.b.now)));
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub dir-find {𝓁} : dir-find-given {𝓁, _}
+dir-find = record {
+  loop-i = λ now. (now.i ≤ length now.es.now) × (find now.es.now now.part.now ≡ find (drop now.i now.es.now) now.part.now);
+  loop-i-measure = λ now. length now.es - now.i;
+}
+
+abbrev pub read-parts {𝓁} : read-parts-given {𝓁, _}
+read-parts = record {
+  loop-i = λ now. (now.i ≤ length now.p.now) × (length now.out ≤ now.i) × (length now.cur ≤ now.i)
+    × (now.out ++ parts_from (drop now.i now.p.now) now.cur ≡ parts now.p.now);
+  loop-i-measure = λ now. length now.p - now.i;
+}
+
+abbrev pub read-walk {𝓁} : (g : _) → read-walk-given {𝓁, _} g
+read-walk g = record {
+  loop-i = λ now. (now.i ≤ now.n)
+    × (walk (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.cur (drop now.i (take now.n now.ps.now))
+       ≡ walk (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.d (take now.n now.ps.now));
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub file-locate {𝓁} : (g : _) → file-locate-given {𝓁, _} g
+file-locate g = record {
+  walk = λ now. (in_volume now.fs.now.1 now.f.old.first ≡ true)
+    × (along (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.f.old.first now.f.old.at ≡ Ok now.f.old.cur)
+    × (in_volume now.fs.now.1 now.f.old.cur ≡ true) × (now.f.old.known ≡ true) × (now.f.old.at ≤ now.k)
+    × (now.f.old.first ≡ now.args.f.old.first) × (now.f.old.size ≡ now.args.f.old.size) × (now.f.old.pos ≡ now.args.f.old.pos);
+  walk-measure = λ now. now.k - now.f.at;
+}
+
+abbrev pub table-free_clusters {𝓁} : (g : _) → table-free_clusters-given {𝓁, _} g
+table-free_clusters g = record {
+  loop-i = λ now. (now.i ≤ now.fs.now.1.clusters) × (now.n ≤ now.i)
+    × (now.n ≡ free_count (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.i);
+  loop-i-measure = λ now. now.fs.1.clusters - now.i;
+}

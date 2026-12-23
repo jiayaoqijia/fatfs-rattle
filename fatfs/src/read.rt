@@ -1,0 +1,214 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Reading: the bytes of clusters and directories, the entries of a directory.
+
+use crate::dir::{entries, find, Entry};
+use crate::file::{start, File};
+use crate::table::chain;
+use crate::{Device, Error, FileSystem};
+
+ghost { from native.List use get_or, replicate };
+
+/// `n` zero bytes.
+#[total]
+fn zero_bytes(n: usize) -> Vec<u8>
+    requires { n ≤ 2 ^ 22 }
+    ensures { result ≡ replicate n 0 }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+/// The `n` bytes of the device from `off`.
+#[total]
+pub fn read_bytes<D: Device>(fs: &FileSystem<D>, off: u64, n: usize) -> Result<Vec<u8>, Error>
+    requires { (off + n ≤ length (D-Device.bytes fs.now.0)) × (n ≤ 2 ^ 22) }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (Ok (take n (drop off (D-Device.bytes fs.now.0)))) }
+    ensures len { (b : List ℕ) → result ≡ Ok b → length b ≡ n }
+{
+    let mut buf = zero_bytes(n);
+    match fs.dev.read_at(off, buf.as_mut_slice()) {
+        Ok(_) => Ok(buf),
+        Err(e) => Err(e),
+    }
+}
+
+/// The bytes of cluster `n`.
+#[total]
+fn read_cluster<D: Device>(fs: &FileSystem<D>, n: u64) -> Result<Vec<u8>, Error>
+    requires { specs.in_volume fs.now.1 n ≡ true }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (Ok (specs.cluster_bytes (D-Device.bytes fs.now.0) fs.now.1 n)) }
+{
+    read_bytes(fs, fs.g.data_at + (n - 2) * fs.g.cluster, fs.g.cluster as usize)
+}
+
+/// Puts the bytes of `b` at the end of `out`.
+#[total]
+fn append(out: &mut Vec<u8>, b: &[u8])
+    ensures { out.new ≡ out.old ++ b.now }
+{
+    let mut j = 0;
+    while j < b.len() {
+        out.push(b[j]);
+        j += 1;
+    }
+}
+
+/// The bytes of the clusters `cs`, one after another.
+#[total]
+fn read_clusters<D: Device>(fs: &FileSystem<D>, cs: &[u32]) -> Result<Vec<u8>, Error>
+    requires { (k : ℕ) → k < length cs.now → specs.in_volume fs.now.1 (get_or cs.now k 0) ≡ true }
+    requires { length cs.now ≤ fs.now.1.clusters }
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (Ok (specs.bytes_of (D-Device.bytes fs.now.0) fs.now.1 cs.now)) }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        let b = match read_cluster(fs, cs[i] as u64) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        append(&mut out, &b);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// The bytes of the chain from `n`.
+#[total]
+fn chain_bytes<D: Device>(fs: &FileSystem<D>, n: u64) -> Result<Vec<u8>, Error>
+    ensures {
+        specs.Got (D-Device.faulty fs.now.0) result
+          (elim (specs.chain (D-Device.bytes fs.now.0) fs.now.1 n) [
+             Err e ↦ Err e | Ok cs ↦ Ok (specs.bytes_of (D-Device.bytes fs.now.0) fs.now.1 cs) ])
+    }
+{
+    match chain(fs, n) {
+        Ok(cs) => read_clusters(fs, &cs),
+        Err(e) => Err(e),
+    }
+}
+
+/// The bytes of the directory whose first cluster is `d`, 0 for the root.
+#[total]
+pub fn dir_bytes<D: Device>(fs: &FileSystem<D>, d: u64) -> Result<Vec<u8>, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.dir_at (D-Device.bytes fs.now.0) fs.now.1 d) }
+{
+    if d != 0 {
+        return chain_bytes(fs, d);
+    }
+    if fs.g.kind == 32 {
+        return chain_bytes(fs, fs.g.root_cluster);
+    }
+    read_bytes(fs, fs.g.root_at, fs.g.root_bytes as usize)
+}
+
+/// The entries of the directory whose first cluster is `d`, "." and ".." among them.
+#[total]
+pub fn dir_entries<D: Device>(fs: &FileSystem<D>, d: u64) -> Result<Vec<Entry>, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.entries_at (D-Device.bytes fs.now.0) fs.now.1 d) }
+{
+    match dir_bytes(fs, d) {
+        Ok(b) => Ok(entries(&b, fs.g.kind == 32)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The parts of a path between its "/", without the empty ones.
+#[total]
+pub fn parts(p: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.parts p.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        i += 1;
+        if c != 47 {
+            cur.push(c);
+            continue;
+        }
+        if cur.len() == 0 {
+            continue;
+        }
+        out.push(cur);
+        cur = Vec::new();
+    }
+    if cur.len() == 0 {
+        return out;
+    }
+    out.push(cur);
+    out
+}
+
+/// The directory that the first `n` parts lead to from the directory at `d`.
+#[total]
+pub fn walk<D: Device>(fs: &FileSystem<D>, d: u64, ps: &[Vec<u8>], n: usize) -> Result<u64, Error>
+    requires { n ≤ length ps.now }
+    ensures {
+        specs.Got (D-Device.faulty fs.now.0) result (specs.walk (D-Device.bytes fs.now.0) fs.now.1 d (take n ps.now))
+    }
+{
+    let mut cur = d;
+    let mut i = 0;
+    while i < n {
+        let es = match dir_entries(fs, cur) {
+            Ok(es) => es,
+            Err(e) => return Err(e),
+        };
+        let (a, first, _) = match find(&es, &ps[i]) {
+            Ok(t) => t,
+            Err(e) => return Err(e),
+        };
+        if a / 16 % 2 != 1 {
+            return Err(Error::NotDir);
+        }
+        cur = first;
+        i += 1;
+    }
+    Ok(cur)
+}
+
+/// The file at the path from the directory at `d`.
+#[total]
+pub fn open_file<D: Device>(fs: &FileSystem<D>, d: u64, path: &[u8]) -> Result<File, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.open_at (D-Device.bytes fs.now.0) fs.now.1 d path.now) }
+{
+    let ps = parts(path);
+    let n = ps.len();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    let d2 = match walk(fs, d, &ps, n - 1) {
+        Ok(d2) => d2,
+        Err(e) => return Err(e),
+    };
+    let es = match dir_entries(fs, d2) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    let (a, first, size) = match find(&es, &ps[n - 1]) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if a / 16 % 2 == 1 {
+        return Err(Error::IsDir);
+    }
+    Ok(start(first, size))
+}
+
+/// The directory at the path from the directory at `d`.
+#[total]
+pub fn open_dir<D: Device>(fs: &FileSystem<D>, d: u64, path: &[u8]) -> Result<u64, Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.open_dir (D-Device.bytes fs.now.0) fs.now.1 d path.now) }
+{
+    let ps = parts(path);
+    walk(fs, d, &ps, ps.len())
+}

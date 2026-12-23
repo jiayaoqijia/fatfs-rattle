@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="fatfs-rattle: a disk whose label holds a small tree of folders and files, and a check mark">
+  <rect width="128" height="128" rx="28" fill="#1d2230"/>
+  <path d="M24 22 H92 L106 36 V104 a2 2 0 0 1 -2 2 H24 a2 2 0 0 1 -2 -2 V24 a2 2 0 0 1 2 -2 Z" fill="#2d3550" stroke="#8fa3e0" stroke-width="4" stroke-linejoin="round"/>
+  <rect x="40" y="22" width="40" height="22" fill="#8fa3e0"/>
+  <rect x="66" y="27" width="8" height="12" fill="#1d2230"/>
+  <g fill="none" stroke="#c9d4ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M38 58 V92 M38 72 H50 M38 90 H50 M56 72 V84 H64"/>
+  </g>
+  <rect x="32" y="52" width="14" height="10" rx="2" fill="#c9d4ff"/>
+  <rect x="50" y="67" width="12" height="9" rx="2" fill="#c9d4ff"/>
+  <rect x="50" y="86" width="10" height="8" rx="1" fill="#e9eeff"/>
+  <rect x="64" y="80" width="10" height="8" rx="1" fill="#e9eeff"/>
+  <path d="M78 96 L86 104 L101 88" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,29 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `iter` and the tree read a directory alike: from its entry, and at the root.
+
+from Rattle.fatfs.specs.Boot use Geometry
+from Rattle.fatfs.specs.Entries use Entry, entries
+from Rattle.fatfs.specs.Read use entries_at, open_dir, parts, parts_from, walk
+from Rattle.fatfs.specs.Tree use dir_bytes, root_bytes
+from Rattle.fatfs.types use Error
+from RattleGenerated.Prelude use Err, Ok, Result, [], eqb, ℕ, ◌≡◌
+from std.List use List
+from std.Path use refl
+
+-- The entries that `iter` gives for the directory that an entry names are those of the bytes that the tree reads for
+-- it.
+pub iter-of-entry : (bs : List ℕ) (g : Geometry) (e : Entry)
+  → entries_at bs g e.first ≡ elim (dir_bytes bs g e) [ Err x ↦ Err x | Ok d ↦ Ok (entries d (eqb g.kind 32)) ]
+iter-of-entry bs g e = refl
+
+-- `iter` of the root gives the entries of the root's bytes, which the tree starts from.
+pub iter-of-root : (bs : List ℕ) (g : Geometry)
+  → entries_at bs g 0 ≡ elim (root_bytes bs g) [ Err x ↦ Err x | Ok d ↦ Ok (entries d (eqb g.kind 32)) ]
+iter-of-root bs g = refl
+
+-- A path of no parts, such as "" or "/", names the directory it starts from.
+pub open-empty : (bs : List ℕ) (g : Geometry) (d : ℕ) → open_dir bs g d [] ≡ Ok d
+unfolding parts walk parts_from
+open-empty bs g d = refl

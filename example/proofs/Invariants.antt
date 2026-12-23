@@ -1,0 +1,18 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The example's reading loop keeps a file whose kept cluster is the chain's, as `read` needs.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.example.crate.given use main-given
+from Rattle.fatfs.specs.Read use Tracks
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-e = λ now. ⊤;
+  loop-path = λ now. ⊤;
+  loop-b = λ now. Tracks now.fs.0.data now.fs.1 now.f;
+}
