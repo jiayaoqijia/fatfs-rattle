@@ -38,14 +38,18 @@ Opened bs g = (volume bs ≡ Ok g) × Sane g (length bs) × Bytes bs
 abbrev pub Outside : ℕ → ℕ → List ℕ → List ℕ → Type 0
 Outside a b old new = (length new ≡ length old) × ((i : ℕ) → (i < a) ⊎ (b ≤ i) → at new i ≡ at old i)
 
+-- A device's history after the event `e`: with `e` at its end, or as before if the device keeps none.
+abbrev pub Noted : List Event → Event → List Event → Type 0
+Noted l e l2 = (l2 ≡ l ++ (e ∷ [])) ⊎ (l2 ≡ l)
+
 -- What a write of `d` at `off` leaves of the bytes `old` and the history `l`.
 abbrev pub Wrote : List ℕ → List Event → Bool → ℕ → List ℕ → Result ⊤ Error → List ℕ → List Event → Type 0
-Wrote old l faulty off d (Ok _) new l2 = (new ≡ patch old off d) × (l2 ≡ l ++ (Write off d ∷ []))
+Wrote old l faulty off d (Ok _) new l2 = (new ≡ patch old off d) × Noted l (Write off d) l2
 Wrote old l faulty off d (Err e) new l2 =
-  (faulty ≡ true) × (e ≡ Io) × Outside off (off + length d) old new × (l2 ≡ l ++ (Write off d ∷ []))
+  (faulty ≡ true) × (e ≡ Io) × Outside off (off + length d) old new × Noted l (Write off d) l2
 
 abbrev pub Synced : List ℕ → List Event → Bool → Result ⊤ Error → List ℕ → List Event → Type 0
-Synced old l faulty (Ok _) new l2 = (new ≡ old) × (l2 ≡ l ++ (Sync ∷ []))
+Synced old l faulty (Ok _) new l2 = (new ≡ old) × Noted l Sync l2
 Synced old l faulty (Err e) new l2 = (faulty ≡ true) × (e ≡ Io) × (new ≡ old) × (l2 ≡ l)
 
 -- The `n` bytes of `v`, the least significant first.
@@ -94,16 +98,9 @@ set_copies bs g n v (suc c) =
 abbrev pub set_entry : List ℕ → Geometry → ℕ → ℕ → List ℕ
 set_entry bs g n v = set_copies bs g n v g.copies
 
--- The writes that do it, in order: the table in use first.
-unfoldable pub set_events : List ℕ → Geometry → ℕ → ℕ → ℕ → List Event
-set_events bs g n v zero = []
-set_events bs g n v (suc c) =
-  set_events bs g n v c
-    ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
-
 -- What a change of the entry leaves. If the device fails, only bytes of the table may have changed.
 abbrev pub Stored : List ℕ → List Event → Bool → Geometry → ℕ → ℕ → Result ⊤ Error → List ℕ → List Event → Type 0
-Stored old l faulty g n v (Ok _) new l2 = (new ≡ set_entry old g n v) × (l2 ≡ l ++ set_events old g n v g.copies)
+Stored old l faulty g n v (Ok _) new l2 = (new ≡ set_entry old g n v) × ((es : List Event) × (l2 ≡ l ++ es))
 Stored old l faulty g n v (Err e) new l2 = (faulty ≡ true) × (e ≡ Io)
 
 -- ---- Free clusters

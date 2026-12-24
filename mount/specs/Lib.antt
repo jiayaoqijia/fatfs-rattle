@@ -1,0 +1,15 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The file that the server is at can be read and written on the volume as it is.
+
+from Prim.Native.Nat use ℕ
+from Rattle.fatfs.specs.Boot use Geometry
+from Rattle.fatfs.specs.Edit use Handle
+from Rattle.fatfs.specs.Write use Usable
+from std.List use List
+from std.Option use Option, none, some
+
+abbrev pub Live : List ℕ → Geometry → Option Handle → Type 0
+Live bs g none = Unit
+Live bs g (some h) = Usable bs g h.file

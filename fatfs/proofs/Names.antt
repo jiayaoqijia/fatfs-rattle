@@ -28,7 +28,8 @@ from Rattle.fatfs.crate.needs use
     dir-utf16-loop-fuel-preserved-goal, dir-utf16-returns-goal, dir-entries-returns-then-stop-goal,
     dir-entries-loop-fuel-preserved-goal, dir-entries-loop-fuel-preserved-2-goal, dir-entries-loop-fuel-preserved-3-goal,
     dir-entries-returns-goal, dir-find_at-returns-then-matches-goal, dir-find_at-loop-i-preserved-goal,
-    dir-only_dots-returns-then-not-is_dot-goal, dir-only_dots-loop-i-preserved-goal, dir-only_dots-returns-goal
+    dir-only_dots-returns-then-not-is_dot-goal, dir-only_dots-loop-i-preserved-goal, dir-only_dots-returns-goal,
+    dir-find_index-loop-i-preserved-goal, dir-find_index-returns-then-matches-clause-found-goal
 from Rattle.fatfs.specs.Boot use at
 from Rattle.fatfs.crate.proofs.Paths use len-zero, parts-byte, parts-cut, parts-end, parts-end-empty, parts-skip, drop-past, find-hit, find-skip, same-len, same-nil, same-step-false, same-step-true, upper-length, upper-nil
 from Rattle.fatfs.specs.Read use parts, parts_from, brief, find, matches, same_bytes
@@ -593,3 +594,34 @@ dir-only_dots-returns known =
   where
     none : all_dots [] ≡ true
     none = unfold all_dots in refl
+
+pub dir-find_index-loop-i-preserved {𝓁} : dir-find_index-loop-i-preserved-goal {𝓁}
+dir-find_index-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let i : ℕ = known.loop-i.i in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ false =
+    elim known.not-then-not-is_dot.branch [
+      inl way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is) refl
+    | inr way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is, ← way.matches.ensures.value, way.if-matches.is) refl ] in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei)
+  , I.1 ∙ find-skip es part i e known.element-es.is c ∙ ap (λ k. find (drop k es) part) (sym ei) )
+
+abbrev pub brief5 : Entry → Result Entry Error
+brief5 e = Ok e
+
+pub okay-of : (a b : Entry) → Some a ≡ Some b → brief5 a ≡ brief5 b
+okay-of a b h = cc h
+
+pub dir-find_index-returns-then-matches-clause-found {𝓁} : dir-find_index-returns-then-matches-clause-found-goal {𝓁}
+dir-find_index-returns-then-matches-clause-found known x h =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ true =
+    rw (← known.is_dot.ensures.value, known.if-not-is_dot.is, ← known.matches.ensures.value, known.if-matches.is) refl in
+  I.1 ∙ find-hit es part known.loop-i.i e known.element-es.is c ∙ okay-of e x (sym known.element-es.is ∙ h)

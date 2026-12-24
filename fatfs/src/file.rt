@@ -260,6 +260,7 @@ pub fn write_all<D: Device>(fs: &mut FileSystem<D>, f: &mut File, data: &[u8]) -
     }
     ensures kept { (u : _) → result ≡ Ok u → specs.Usable (D-Device.bytes fs.new.0) fs.old.1 f.new }
     ensures spared { specs.SparedAll (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 f.old }
+    ensures inside { f.new.pos ≤ f.new.size }
 {
     opened(&*fs);
     let cl = fs.g.cluster as usize;

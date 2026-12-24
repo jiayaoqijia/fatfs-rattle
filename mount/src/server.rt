@@ -1,0 +1,920 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Answers the kernel's requests with a volume. Every request gets an answer, or none if the kernel wants none, on any
+//! bytes: nothing here can panic or loop.
+
+use crate::wire::{answer, name_at, num, put, put_all, put_attr};
+use fatfs::{Device, Dir, Entry, Error, FileSystem, Handle};
+
+/// A file or directory that the kernel knows by its number, which is its index here plus one. The root is the first.
+#[derive(Drop)]
+pub struct Node {
+    /// Whether the number is in use.
+    used: bool,
+    dir: bool,
+    /// The directory that holds it, and the slot of its entry there.
+    parent: u64,
+    slot: u64,
+    first: u64,
+    size: u64,
+    /// How often the kernel has looked it up, and has it open.
+    refs: u64,
+    opens: u64,
+    /// It was removed while it was open: it has a hidden name, and goes when the last one closes it.
+    hidden: bool,
+}
+
+/// A volume, and what the kernel knows of it.
+#[derive(Drop)]
+#[keyed_by(Device)]
+pub struct Server<D: Device> {
+    fs: FileSystem<D>,
+    nodes: Vec<Node>,
+    /// The file that was read or written last, open at its place, its index in `nodes`, and whether its entry in the
+    /// directory is behind.
+    cur: Option<Handle>,
+    at: usize,
+    behind: bool,
+    uid: u64,
+    gid: u64,
+    ghost live: { specs.Live (D-Device.bytes fs.0) fs.1 cur },
+}
+
+/// The kernel's number for an error.
+#[total]
+fn errno(e: &Error) -> u64 {
+    match e {
+        Error::Io => 5,
+        Error::Boot(_) => 5,
+        Error::Chain(_) => 5,
+        Error::Short(_) => 5,
+        Error::Loop(_) => 5,
+        Error::NotFound => 2,
+        Error::IsDir => 21,
+        Error::NotDir => 20,
+        Error::Full => 28,
+        Error::RootFull => 28,
+        Error::Name => 22,
+        Error::Exists => 17,
+        Error::NotEmpty => 39,
+        Error::IntoItself => 22,
+        Error::TooBig => 27,
+        Error::SmallTable => 30,
+    }
+}
+
+/// A result with the kernel's number for its error.
+#[total]
+fn told<T: Drop>(r: Result<T, Error>) -> Result<T, u64> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(errno(&e)),
+    }
+}
+
+/// The name that a file gets when it is removed while it is open.
+#[total]
+fn hidden_name(id: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_all(&mut out, b".fuse_hidden");
+    let mut v = id as u64;
+    let mut k: usize = 0;
+    while k < 16 {
+        out.push(97 + (v % 16) as u8);
+        v = v / 16;
+        k += 1;
+    }
+    out
+}
+
+impl<D: Device + Drop> Server<D> {
+    /// A server of the volume, whose files belong to `uid` and `gid`.
+    #[total]
+    pub fn new(fs: FileSystem<D>, uid: u64, gid: u64) -> Server<D> {
+        let mut nodes = Vec::new();
+        nodes.push(Node { used: true, dir: true, parent: 0, slot: 0, first: 0, size: 0, refs: 1, opens: 0, hidden: false });
+        Server { fs, nodes, cur: None, at: 0, behind: false, uid, gid }
+    }
+
+    /// The index of the node that a number names.
+    #[total]
+    fn index(&self, id: u64) -> Result<usize, u64> {
+        if id == 0 || id > self.nodes.len() as u64 {
+            return Err(116);
+        }
+        let i = (id - 1) as usize;
+        if !self.nodes[i].used {
+            return Err(116);
+        }
+        Ok(i)
+    }
+
+    /// The directory that a number names.
+    #[total]
+    fn dir(&self, id: u64) -> Result<Dir, u64> {
+        match self.index(id) {
+            Ok(i) => {
+                if i < self.nodes.len() && self.nodes[i].dir { Ok(Dir::from_number(self.nodes[i].first)) } else { Err(20) }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The node of the entry at `slot` of the directory `parent`.
+    #[total]
+    fn node_of(&self, parent: u64, slot: u64) -> Option<usize> {
+        let mut i = 1;
+        while i < self.nodes.len() {
+            if self.nodes[i].used && self.nodes[i].parent == parent && self.nodes[i].slot == slot {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The node of an entry, a new one if the kernel doesn't know it.
+    #[total]
+    fn known(&mut self, parent: u64, slot: u64, dir: bool, first: u64, size: u64) -> usize {
+        match self.node_of(parent, slot) {
+            Some(i) => return i,
+            None => {}
+        }
+        let node = Node { used: true, dir, parent, slot, first, size, refs: 0, opens: 0, hidden: false };
+        let mut i = 1;
+        while i < self.nodes.len() {
+            if !self.nodes[i].used {
+                self.nodes[i] = node;
+                return i;
+            }
+            i += 1;
+        }
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    /// Writes the entry of the file that was written last, if it is behind.
+    #[total]
+    fn settle(&mut self) -> Result<(), u64> {
+        if !self.behind {
+            return Ok(());
+        }
+        self.behind = false;
+        match self.cur.take() {
+            Some(mut h) => {
+                let r = self.fs.save(&mut h);
+                self.cur = Some(h);
+                told(r)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The same, and the server is at no file then, so that the volume may change in other ways.
+    #[total]
+    fn leave(&mut self) -> Result<(), u64>
+        ensures idle { self.new.cur ≡ None }
+    {
+        let r = self.settle();
+        self.cur = None;
+        self.at = 0;
+        r
+    }
+
+    /// The handle of node `i`, taken from the server: the one it is at, or a new one.
+    #[total]
+    fn take(&mut self, i: usize) -> Result<Handle, u64>
+        ensures ok { (h : _) → result ≡ Ok h → specs.Live (D-Device.bytes self.new.fs.0) self.new.fs.1 (Some h) }
+        ensures idle { (h : _) → result ≡ Ok h → self.new.cur ≡ None }
+    {
+        if self.at == i {
+            match self.cur.take() {
+                Some(h) => return Ok(h),
+                None => {}
+            }
+        }
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        if i >= self.nodes.len() {
+            return Err(116);
+        }
+        let n = &self.nodes[i];
+        if n.dir {
+            return Err(21);
+        }
+        self.at = i;
+        Ok(Handle::from_parts(&Dir::from_number(n.parent), n.slot, n.first, n.size))
+    }
+
+    /// Gives the handle back.
+    #[total]
+    fn give(&mut self, h: Handle, behind: bool)
+        requires { specs.Live (D-Device.bytes self.old.fs.0) self.old.fs.1 (Some h) }
+    {
+        if self.at < self.nodes.len() {
+            let i = self.at;
+            let first = h.first();
+            let size = h.len();
+            self.nodes[i].first = first;
+            self.nodes[i].size = size;
+        }
+        self.behind = self.behind || behind;
+        self.cur = Some(h);
+    }
+
+    /// Up to `n` bytes of the file from `off` on.
+    #[total]
+    fn read(&mut self, i: usize, off: u64, n: u64) -> Result<Vec<u8>, u64> {
+        let mut h = match self.take(i) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        if off >= h.len() {
+            self.give(h, false);
+            return Ok(out);
+        }
+        h.seek(off);
+        let mut left = n;
+        while left > 0 {
+            match self.fs.read_handle(&mut h, left) {
+                Ok(b) => {
+                    if b.len() == 0 {
+                        break;
+                    }
+                    left = left.saturating_sub(b.len() as u64);
+                    put_all(&mut out, &b);
+                }
+                Err(e) => {
+                    self.give(h, false);
+                    return Err(errno(&e));
+                }
+            }
+        }
+        self.give(h, false);
+        Ok(out)
+    }
+
+    /// Writes `data` at the handle's end or before it.
+    #[total]
+    fn write_at(&mut self, h: &mut Handle, off: u64, data: &[u8]) -> Result<(), u64>
+        requires { specs.Live (D-Device.bytes self.old.fs.0) self.old.fs.1 (Some h.old) }
+        requires idle { self.old.cur ≡ None }
+        ensures { specs.Live (D-Device.bytes self.new.fs.0) self.new.fs.1 (Some h.new) }
+        ensures idle { self.new.cur ≡ None }
+    {
+        h.seek(off);
+        match self.fs.write_all(h, data) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                h.forget();
+                Err(errno(&e))
+            }
+        }
+    }
+
+    /// Makes the file `size` bytes long if it is shorter, with zeros at its end.
+    #[total]
+    fn lengthen(&mut self, h: &mut Handle, size: u64) -> Result<(), u64>
+        requires { specs.Live (D-Device.bytes self.old.fs.0) self.old.fs.1 (Some h.old) }
+        requires idle { self.old.cur ≡ None }
+        ensures { specs.Live (D-Device.bytes self.new.fs.0) self.new.fs.1 (Some h.new) }
+        ensures idle { self.new.cur ≡ None }
+    {
+        if size > 4294967295 {
+            return Err(27);
+        }
+        let mut z = Vec::new();
+        let mut k: usize = 0;
+        while k < 65536 {
+            z.push(0);
+            k += 1;
+        }
+        let mut fuel: u64 = 65537;
+        while fuel > 0 && h.len() < size {
+            fuel -= 1;
+            let left = size - h.len();
+            if left < 65536 {
+                z.truncate(left as usize);
+            }
+            let end = h.len();
+            match self.write_at(h, end, &z) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `data` at `off`, after zeros if the file is shorter.
+    #[total]
+    fn write(&mut self, i: usize, off: u64, data: &[u8]) -> Result<(), u64> {
+        let mut h = match self.take(i) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        let r = match self.lengthen(&mut h, off) {
+            Ok(_) => self.write_at(&mut h, off, data),
+            Err(e) => Err(e),
+        };
+        self.give(h, true);
+        r
+    }
+
+    /// Makes the file `size` bytes long.
+    #[total]
+    fn set_size(&mut self, i: usize, size: u64) -> Result<(), u64> {
+        let mut h = match self.take(i) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        if size >= h.len() {
+            let r = self.lengthen(&mut h, size);
+            self.give(h, true);
+            return r;
+        }
+        h.seek(size);
+        match self.fs.truncate(&mut h) {
+            Ok(_) => {
+                self.give(h, false);
+                Ok(())
+            }
+            Err(e) => {
+                self.behind = false;
+                Err(errno(&e))
+            }
+        }
+    }
+
+    // ---- Answers
+
+    /// What the kernel wants to know of node `i`.
+    #[total]
+    fn attr(&self, out: &mut Vec<u8>, i: usize) {
+        if i < self.nodes.len() {
+            let n = &self.nodes[i];
+            put_attr(out, (i as u64).saturating_add(1), n.dir, if n.dir { 4096 } else { n.size }, self.uid, self.gid);
+        }
+    }
+
+    /// The answer that a name leads to node `i`, which the kernel then knows once more.
+    #[total]
+    fn entry(&mut self, i: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        if i < self.nodes.len() {
+            let refs = self.nodes[i].refs.saturating_add(1);
+            self.nodes[i].refs = refs;
+        }
+        put(&mut out, (i as u64).saturating_add(1), 8);
+        put(&mut out, 0, 8);
+        // Names and sizes hold for a second.
+        put(&mut out, 1, 8);
+        put(&mut out, 1, 8);
+        put(&mut out, 0, 8);
+        self.attr(&mut out, i);
+        out
+    }
+
+    /// The answer about node `i`.
+    #[total]
+    fn about(&self, i: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        put(&mut out, 1, 8);
+        put(&mut out, 0, 8);
+        self.attr(&mut out, i);
+        out
+    }
+
+    #[total]
+    fn find(&mut self, dir: &Dir, name: &[u8]) -> Result<usize, u64> {
+        let e = match told(self.fs.lookup(dir, name)) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        Ok(self.known(dir.number(), e.slot(), e.is_dir(), e.to_dir().number(), e.len()))
+    }
+
+    #[total]
+    fn lookup(&mut self, id: u64, body: &[u8]) -> Result<Vec<u8>, u64> {
+        let dir = match self.dir(id) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        match self.find(&dir, &name_at(body, 0)) {
+            Ok(i) => Ok(self.entry(i)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A new file, which the server is at then.
+    #[total]
+    fn create(&mut self, id: u64, name: &[u8]) -> Result<usize, u64> {
+        let dir = match self.dir(id) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        let h = match told(self.fs.create_file(&dir, name)) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        Ok(self.known(dir.number(), h.slot(), false, 0, 0))
+    }
+
+    #[total]
+    fn mkdir(&mut self, id: u64, name: &[u8]) -> Result<Vec<u8>, u64> {
+        let dir = match self.dir(id) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        match told(self.fs.create_dir(&dir, name)) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        match self.find(&dir, name) {
+            Ok(i) => Ok(self.entry(i)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The number of node `i` may name something else from now on.
+    #[total]
+    fn let_go(&mut self, i: usize)
+        ensures same { self.new.cur ≡ self.old.cur }
+    {
+        if i > 0 && i < self.nodes.len() {
+            self.nodes[i].used = false;
+        }
+    }
+
+    /// Removes a name: a file, or an empty directory if `want_dir`. A file that is open gets a hidden name instead, and
+    /// goes when it is closed.
+    #[total]
+    fn unlink(&mut self, dir: &Dir, name: &[u8], want_dir: bool) -> Result<(), u64>
+        ensures idle { self.new.cur ≡ None }
+    {
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        let e = match told(self.fs.lookup(dir, name)) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        if e.is_dir() != want_dir {
+            return Err(if want_dir { 20 } else { 21 });
+        }
+        let node = self.node_of(dir.number(), e.slot());
+        match node {
+            Some(i) => {
+                if i < self.nodes.len() && self.nodes[i].opens > 0 && !want_dir {
+                    let hide = hidden_name(i);
+                    match told(self.fs.rename(dir, name, dir, &hide)) {
+                        Ok(_) => {}
+                        Err(e) => return Err(e),
+                    }
+                    let e2 = match told(self.fs.lookup(dir, &hide)) {
+                        Ok(e) => e,
+                        Err(e) => return Err(e),
+                    };
+                    let slot = e2.slot();
+                    if i < self.nodes.len() {
+                        self.nodes[i].slot = slot;
+                        self.nodes[i].hidden = true;
+                    }
+                    return Ok(());
+                }
+            }
+            None => {}
+        }
+        match told(self.fs.remove(dir, name)) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        match node {
+            Some(i) => self.let_go(i),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Gives an entry another place, and tells its node.
+    #[total]
+    fn shift(&mut self, dir: &Dir, name: &[u8], to: &Dir, name2: &[u8]) -> Result<(), u64>
+        requires idle { self.old.cur ≡ None }
+        ensures idle { self.new.cur ≡ None }
+    {
+        let e = match told(self.fs.lookup(dir, name)) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        let node = self.node_of(dir.number(), e.slot());
+        match told(self.fs.rename(dir, name, to, name2)) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        let e2 = match told(self.fs.lookup(to, name2)) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        let slot = e2.slot();
+        let parent = to.number();
+        match node {
+            Some(i) => {
+                if i < self.nodes.len() {
+                    self.nodes[i].parent = parent;
+                    self.nodes[i].slot = slot;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn rename(&mut self, id: u64, name: &[u8], id2: u64, name2: &[u8], flags: u64) -> Result<(), u64> {
+        let dir = match self.dir(id) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        let to = match self.dir(id2) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        if flags > 1 {
+            return Err(22);
+        }
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        let e = match told(self.fs.lookup(&dir, name)) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.fs.lookup(&to, name2) {
+            Ok(old) => {
+                if dir.number() == to.number() && old.slot() == e.slot() {
+                    // The same entry: only the case changes, by way of another name.
+                    let between = hidden_name(0);
+                    match self.shift(&dir, name, &dir, &between) {
+                        Ok(_) => {}
+                        Err(e) => return Err(e),
+                    }
+                    return self.shift(&dir, &between, &to, name2);
+                }
+                if flags == 1 {
+                    return Err(17);
+                }
+                if e.is_dir() && !old.is_dir() {
+                    return Err(20);
+                }
+                match self.unlink(&to, name2, e.is_dir()) {
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(_) => {}
+        }
+        self.shift(&dir, name, &to, name2)
+    }
+
+    /// The entries of a directory from the one at `off` on, as many as fit in `room` bytes.
+    #[total]
+    fn list(&self, id: u64, off: u64, room: u64) -> Result<Vec<u8>, u64> {
+        let dir = match self.dir(id) {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+        let es = match told(self.fs.iter(&dir)) {
+            Ok(es) => es,
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < es.len() {
+            let k = i;
+            i += 1;
+            if (k as u64) < off {
+                continue;
+            }
+            let name = es[k].name();
+            let mut one = Vec::new();
+            put(&mut one, 4294967295, 8);
+            put(&mut one, i as u64, 8);
+            put(&mut one, name.len() as u64, 4);
+            put(&mut one, if es[k].is_dir() { 4 } else { 8 }, 4);
+            put_all(&mut one, &name);
+            let pad = 7 - (one.len().saturating_add(7)) % 8;
+            put(&mut one, 0, pad);
+            if (out.len() as u64).saturating_add(one.len() as u64) > room {
+                return Ok(out);
+            }
+            put_all(&mut out, &one);
+        }
+        Ok(out)
+    }
+
+    /// One less has the file open. A file that was removed meanwhile goes with the last one.
+    #[total]
+    fn close(&mut self, id: u64) -> Result<(), u64> {
+        let i = match self.index(id) {
+            Ok(i) => i,
+            Err(e) => return Err(e),
+        };
+        if i >= self.nodes.len() {
+            return Err(116);
+        }
+        let opens = self.nodes[i].opens.saturating_sub(1);
+        self.nodes[i].opens = opens;
+        if self.at == i {
+            match self.settle() {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if opens > 0 || i >= self.nodes.len() || !self.nodes[i].hidden {
+            return Ok(());
+        }
+        match self.leave() {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        if i >= self.nodes.len() {
+            return Err(116);
+        }
+        let dir = Dir::from_number(self.nodes[i].parent);
+        self.nodes[i].hidden = false;
+        let r = told(self.fs.remove(&dir, &hidden_name(i)));
+        self.let_go(i);
+        r
+    }
+
+    /// The kernel forgets node `id`, which it had looked up `n` times.
+    #[total]
+    fn forget(&mut self, id: u64, n: u64) {
+        match self.index(id) {
+            Ok(i) => {
+                if i > 0 && i < self.nodes.len() {
+                    let refs = self.nodes[i].refs.saturating_sub(n);
+                    self.nodes[i].refs = refs;
+                    if refs == 0 && self.nodes[i].opens == 0 && self.at != i {
+                        self.nodes[i].used = false;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Saves the file that the server is at, and makes everything durable.
+    #[total]
+    pub fn flush(&mut self) -> Result<(), u64> {
+        let r = self.leave();
+        match told(self.fs.flush()) {
+            Ok(_) => r,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The size and the free space of the volume.
+    #[total]
+    fn space(&self) -> Result<Vec<u8>, u64> {
+        let free = match told(self.fs.stats()) {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        let (cluster, clusters) = self.fs.geometry();
+        let mut out = Vec::new();
+        put(&mut out, clusters, 8);
+        put(&mut out, free, 8);
+        put(&mut out, free, 8);
+        put(&mut out, 0, 16);
+        put(&mut out, cluster, 4);
+        put(&mut out, 255, 4);
+        put(&mut out, cluster, 4);
+        put(&mut out, 0, 28);
+        Ok(out)
+    }
+
+    #[total]
+    fn set_attr(&mut self, id: u64, body: &[u8]) -> Result<Vec<u8>, u64> {
+        let i = match self.index(id) {
+            Ok(i) => i,
+            Err(e) => return Err(e),
+        };
+        // Of all that can be set, FAT keeps the size here; owner, mode and times stay as they are.
+        if num(body, 0, 4) / 8 % 2 == 1 {
+            match self.set_size(i, num(body, 16, 8)) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.about(i))
+    }
+
+    #[total]
+    fn open(&mut self, id: u64) -> Result<Vec<u8>, u64> {
+        let i = match self.index(id) {
+            Ok(i) => i,
+            Err(e) => return Err(e),
+        };
+        if i < self.nodes.len() {
+            let opens = self.nodes[i].opens.saturating_add(1);
+            self.nodes[i].opens = opens;
+        }
+        let mut out = Vec::new();
+        put(&mut out, 0, 16);
+        Ok(out)
+    }
+
+    /// The answer to a request, without its first 16 bytes; an error is the kernel's number for it.
+    #[total]
+    fn serve(&mut self, op: u64, id: u64, b: &[u8]) -> Result<Vec<u8>, u64> {
+        let none: Vec<u8> = Vec::new();
+        if op == 26 {
+            // The protocol's version 7.31, writes of more than a page, and up to 32 pages in one.
+            let mut out = Vec::new();
+            put(&mut out, 7, 4);
+            put(&mut out, 31, 4);
+            put(&mut out, num(b, 8, 4), 4);
+            put(&mut out, 4194304 + 32, 4);
+            put(&mut out, 12, 2);
+            put(&mut out, 9, 2);
+            put(&mut out, 131072, 4);
+            put(&mut out, 1, 4);
+            put(&mut out, 32, 2);
+            put(&mut out, 0, 34);
+            return Ok(out);
+        }
+        if op == 1 {
+            return self.lookup(id, b);
+        }
+        if op == 3 {
+            return match self.index(id) {
+                Ok(i) => Ok(self.about(i)),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 4 {
+            return self.set_attr(id, b);
+        }
+        if op == 8 || op == 35 {
+            // A new file, by mknod, or by create, which opens it as well. Other kinds of node are not for FAT.
+            if op == 8 && num(b, 0, 4) / 4096 % 16 != 8 {
+                return Err(1);
+            }
+            let i = match self.create(id, &name_at(b, 16)) {
+                Ok(i) => i,
+                Err(e) => return Err(e),
+            };
+            let mut out = self.entry(i);
+            if op == 35 {
+                match self.open((i as u64).saturating_add(1)) {
+                    Ok(more) => put_all(&mut out, &more),
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(out);
+        }
+        if op == 9 {
+            return self.mkdir(id, &name_at(b, 8));
+        }
+        if op == 10 || op == 11 {
+            let dir = match self.dir(id) {
+                Ok(d) => d,
+                Err(e) => return Err(e),
+            };
+            return match self.unlink(&dir, &name_at(b, 0), op == 11) {
+                Ok(_) => Ok(none),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 12 || op == 45 {
+            let start = if op == 12 { 8 } else { 16 };
+            let flags = if op == 12 { 0 } else { num(b, 8, 4) };
+            let name = name_at(b, start);
+            let next = name.len().saturating_add(start + 1);
+            let name2 = name_at(b, next);
+            return match self.rename(id, &name, num(b, 0, 8), &name2, flags) {
+                Ok(_) => Ok(none),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 14 {
+            return self.open(id);
+        }
+        if op == 15 {
+            let i = match self.index(id) {
+                Ok(i) => i,
+                Err(e) => return Err(e),
+            };
+            let n = num(b, 16, 4);
+            return self.read(i, num(b, 8, 8), if n > 1048576 { 1048576 } else { n });
+        }
+        if op == 16 {
+            let i = match self.index(id) {
+                Ok(i) => i,
+                Err(e) => return Err(e),
+            };
+            let mut data = Vec::new();
+            let mut k = 40;
+            while k < b.len() {
+                data.push(b[k]);
+                k += 1;
+            }
+            let most = num(b, 16, 4);
+            data.truncate(if most < 1048576 { most as usize } else { 1048576 });
+            return match self.write(i, num(b, 8, 8), &data) {
+                Ok(_) => {
+                    let mut out = Vec::new();
+                    put(&mut out, data.len() as u64, 8);
+                    Ok(out)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        if op == 17 {
+            return self.space();
+        }
+        if op == 18 {
+            return match self.close(id) {
+                Ok(_) => Ok(none),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 20 || op == 30 || op == 38 {
+            return match self.flush() {
+                Ok(_) => Ok(none),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 25 {
+            return match self.settle() {
+                Ok(_) => Ok(none),
+                Err(e) => Err(e),
+            };
+        }
+        if op == 27 {
+            let mut out = Vec::new();
+            put(&mut out, 0, 16);
+            return Ok(out);
+        }
+        if op == 28 {
+            return self.list(id, num(b, 8, 8), num(b, 16, 4));
+        }
+        if op == 29 {
+            return Ok(none);
+        }
+        // No such request here: links, extended attributes and the like.
+        Err(38)
+    }
+
+    /// The answer to a request as the kernel sends it, or none if it wants none.
+    #[total]
+    pub fn reply(&mut self, request: &[u8]) -> Option<Vec<u8>> {
+        if request.len() < 40 {
+            return None;
+        }
+        let op = num(request, 4, 4);
+        let unique = num(request, 8, 8);
+        let id = num(request, 16, 8);
+        let mut b = Vec::new();
+        let mut k = 40;
+        while k < request.len() {
+            b.push(request[k]);
+            k += 1;
+        }
+        if op == 2 {
+            self.forget(id, num(&b, 0, 8));
+            return None;
+        }
+        if op == 42 {
+            let mut left = num(&b, 0, 4);
+            let mut at: usize = 8;
+            while left > 0 && at < b.len() {
+                self.forget(num(&b, at, 8), num(&b, at.saturating_add(8), 8));
+                at = at.saturating_add(16);
+                left -= 1;
+            }
+            return None;
+        }
+        if op == 36 {
+            return None;
+        }
+        Some(match self.serve(op, id, &b) {
+            Ok(body) => answer(unique, 0, &body),
+            Err(e) => answer(unique, e, &b"".to_vec()),
+        })
+    }
+}

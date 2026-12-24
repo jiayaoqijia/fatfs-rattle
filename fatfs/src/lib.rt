@@ -95,9 +95,11 @@ mod write;
 mod change;
 mod edit;
 mod ops;
+mod disk;
 pub use dir::Entry;
 pub use file::File;
 pub use ops::Handle;
+pub use disk::FileDevice;
 
 use std::marker::Model;
 use boot::{le_at, read_geometry};
@@ -116,7 +118,7 @@ pub enum Event {
 pub trait Device {
     /// What a read sees.
     ghost bytes: { Self → List ℕ };
-    /// Every write and sync so far, in order.
+    /// Every write and sync so far, in order, if the device keeps them.
     ghost log: { Self → List types.Event };
     /// Whether reads, writes and syncs may fail.
     ghost faulty: { Self → Bool };
@@ -167,12 +169,7 @@ impl Device for MemDevice {
 
     #[total]
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), Error> {
-        let o = off as usize;
-        let mut i = 0;
-        while i < buf.len() {
-            buf[i] = self.data[o + i];
-            i += 1;
-        }
+        write::fill(&self.data, off as usize, buf);
         Ok(())
     }
 
@@ -285,6 +282,40 @@ impl<D: Device + Drop> FileSystem<D> {
         read::dir_entries(self, dir.first)
     }
 
+    /// The entry of a directory that a name gives, passing over "." and "..": what the first step of a path finds.
+    #[total]
+    pub fn lookup(&self, dir: &Dir, name: &[u8]) -> Result<Entry, Error>
+        ensures {
+            (e : _) → result ≡ Ok e → (es : List specs.Entry)
+              × (specs.entries_at (D-Device.bytes self.now.0) self.now.1 dir.now ≡ Ok es) × (specs.find es name.now ≡ Ok e)
+        }
+    {
+        ops::lookup(self, dir.first, name)
+    }
+
+    /// The file of an entry of `dir`, for reading and writing, at its start.
+    #[total]
+    pub fn handle(&self, dir: &Dir, entry: &Entry) -> Handle
+        ensures { result ≡ record { dir = dir.now; at = entry.now.at_index; file = specs.start entry.now.first entry.now.size } }
+        ensures fresh { specs.Fresh result }
+    {
+        ops::handle(dir.first, entry)
+    }
+
+    /// Reads at the handle's position, as `read` does with a file.
+    #[total]
+    pub fn read_handle(&self, h: &mut Handle, n: u64) -> Result<Vec<u8>, Error>
+        requires { specs.Usable (D-Device.bytes self.now.0) self.now.1 h.old.file }
+        ensures {
+            specs.Got (D-Device.faulty self.now.0) result
+              (specs.read_file (D-Device.bytes self.now.0) self.now.1 h.old.file.first h.old.file.size h.old.file.pos n)
+        }
+        ensures kept { specs.Usable (D-Device.bytes self.now.0) self.now.1 h.new.file }
+        ensures same { (h.new.dir ≡ h.old.dir) × (h.new.at ≡ h.old.at) × (h.new.file.size ≡ h.old.file.size) }
+    {
+        file::read(self, &mut h.file, n)
+    }
+
     /// The directory at a path from `dir`. The parts of the path are split at "/", empty parts are passed over, and
     /// "." and ".." are not steps of a path.
     #[total]
@@ -361,6 +392,7 @@ impl<D: Device + Drop> FileSystem<D> {
         }
         ensures kept { (u : _) → result ≡ Ok u → specs.Usable (D-Device.bytes self.new.0) self.old.1 h.new.file }
         ensures spared { specs.SparedAll (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.file }
+        ensures inside { h.new.file.pos ≤ h.new.file.size }
     {
         file::write_all(self, &mut h.file, data)
     }
@@ -480,6 +512,22 @@ impl Model for Dir {
 }
 
 impl Dir {
+    /// The number that names the directory on its volume: its first cluster, 0 for the root.
+    #[total]
+    pub fn number(&self) -> u64
+        ensures { result ≡ self.now }
+    {
+        self.first
+    }
+
+    /// The directory of that number. A number that is no directory's gives errors, or entries that mean nothing.
+    #[total]
+    pub fn from_number(first: u64) -> Dir
+        ensures { result ≡ first }
+    {
+        Dir { first }
+    }
+
     /// The directory whose first cluster is `first`.
     #[total]
     pub(crate) fn at(first: u64) -> Dir

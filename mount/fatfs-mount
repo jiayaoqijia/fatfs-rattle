@@ -1,0 +1,26 @@
+#!/bin/bash
+# Copyright 2026 The fatfs-rattle Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Mounts a FAT volume through the proved code, as root:
+#
+#     mount/fatfs-mount IMAGE FOLDER [UID GID]
+#
+# IMAGE is a file or a block device that nothing else has mounted. Its files belong to UID and GID, by default those of
+# the user who ran sudo. The server runs in the background; `umount FOLDER` ends it and makes everything durable.
+# FATFS_MOUNT names the server's program, by default bazel-bin/mount/mount of this repository.
+
+set -eu
+[ $# -eq 2 ] || [ $# -eq 4 ] || { echo "fatfs-mount IMAGE FOLDER [UID GID]" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+server=${FATFS_MOUNT:-$here/bazel-bin/mount/mount}
+image=$1; folder=$2; uid=${3:-${SUDO_UID:-0}}; gid=${4:-${SUDO_GID:-0}}
+exec 3<> /dev/fuse
+mount -i -t fuse -o "fd=3,rootmode=40000,user_id=0,group_id=0,allow_other,default_permissions" fatfs-rattle "$folder"
+"$server" "$image" "$uid" "$gid" <&3 3>&- &
+exec 3>&-
+# The volume opens, or the server is gone and so must the mount be.
+if ! stat "$folder/." > /dev/null 2>&1; then
+    umount -l "$folder" 2> /dev/null || true
+    exit 1
+fi

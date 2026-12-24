@@ -5,7 +5,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true,
     ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from Rattle.fatfs.crate.given use boot-le_at-given, impl-Device-for-MemDevice-read_at-given, table-read_le-given, table-chain-given, dir-trimmed-given,
+from Rattle.fatfs.crate.given use boot-le_at-given, write-fill-given, table-read_le-given, table-chain-given, dir-trimmed-given,
     dir-put_part-given, dir-oem_first5-given, dir-checksum-given, dir-zeros-given, dir-put_units-given,
     dir-unpadded-given, dir-utf16-given, dir-copy_bytes-given, dir-entries-given,
     read-zero_bytes-given, read-append-given, read-read_clusters-given,
@@ -18,16 +18,17 @@ from Rattle.fatfs.crate.given use boot-le_at-given, impl-Device-for-MemDevice-re
     edit-grown-given, edit-plan_drop-given, ops-grow_by-given,
     dir-find_at-given, dir-only_dots-given,
     edit-dot_entry-given, ops-parent_of-given, ops-lies_in-given, ops-dotdot_slot-given,
-    file-write_all-given
+    file-write_all-given, dir-find_index-given
 from native.List use get_or, replicate
 from Rattle.fatfs.specs.Boot use le
 from Rattle.fatfs.specs.Table use bytes_of, chain, chain_to_end, prepend
 from Rattle.fatfs.specs.Table use free_count, in_volume, raw
 from Rattle.fatfs.specs.Read use along, find, parts, parts_from, same_bytes, utf8, walk
 from Rattle.fatfs.specs.Tree use upper
+from Rattle.fatfs.types use Event
 from Rattle.fatfs.specs.Edit use all_dots, Elsewhere, Extended, TableKept
 from Rattle.fatfs.specs.Read use dir_at
-from Rattle.fatfs.specs.Write use SparedAll, Usable, WrittenAll, Freed, OnlyIn, Opened, Outside, patch, set_copies, set_events, to_le
+from Rattle.fatfs.specs.Write use SparedAll, Usable, WrittenAll, Freed, OnlyIn, Opened, Outside, patch, set_copies, to_le
 from Rattle.fatfs.specs.Entries use entries, first5, keep_upto, lower, oem, scan, sum_from, units, utf16, utf16_from
 
 abbrev pub boot-le_at {𝓁} : boot-le_at-given {𝓁, _}
@@ -36,10 +37,10 @@ boot-le_at = record {
   loop-k-measure = λ now. now.k;
 }
 
-abbrev pub impl-Device-for-MemDevice-read_at {𝓁} : impl-Device-for-MemDevice-read_at-given {𝓁, _}
-impl-Device-for-MemDevice-read_at = record {
+abbrev pub write-fill {𝓁} : write-fill-given {𝓁, _}
+write-fill = record {
   loop-i = λ now. (now.i ≤ length now.buf.old)
-    × ((j : ℕ) → j < now.i → get_or now.buf.old j 0 ≡ get_or now.self.now.data (now.o + j) 0);
+    × ((j : ℕ) → j < now.i → get_or now.buf.old j 0 ≡ get_or now.data.now (now.o + j) 0);
   loop-i-measure = λ now. length now.buf - now.i;
 }
 
@@ -227,8 +228,7 @@ write-store g = record {
   loop-c = λ now. (now.c ≤ now.g.now.copies)
     × (g.D-Device.faulty now.dev.old ≡ g.D-Device.faulty now.args.dev.old)
     × (g.D-Device.bytes now.dev.old ≡ set_copies (g.D-Device.bytes now.args.dev.old) now.g.now now.n now.v now.c)
-    × (g.D-Device.log now.dev.old ≡ g.D-Device.log now.args.dev.old
-         ++ set_events (g.D-Device.bytes now.args.dev.old) now.g.now now.n now.v now.c);
+    × ((es : List Event) × (g.D-Device.log now.dev.old ≡ g.D-Device.log now.args.dev.old ++ es));
   loop-c-measure = λ now. now.g.copies - now.c;
 }
 
@@ -443,4 +443,10 @@ file-write_all g = record {
         (g.D-Device.bytes now.fs.old.0) now.f.old
     × SparedAll (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.args.f.old;
   loop-i-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub dir-find_index {𝓁} : dir-find_index-given {𝓁, _}
+dir-find_index = record {
+  loop-i = λ now. (now.i ≤ length now.es.now) × (find now.es.now now.part.now ≡ find (drop now.i now.es.now) now.part.now);
+  loop-i-measure = λ now. length now.es - now.i;
 }

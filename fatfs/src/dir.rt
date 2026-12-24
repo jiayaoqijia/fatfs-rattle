@@ -9,7 +9,7 @@ use crate::Dir;
 use crate::file::{start, File};
 use std::marker::Model;
 
-ghost { from native.List use replicate };
+ghost { from native.List use replicate, get_elem? };
 
 /// `a` if `c`, else `b`.
 #[total]
@@ -360,6 +360,14 @@ impl Entry {
         self.attrs / 16 % 2 == 1
     }
 
+    /// The slot of the entry in its directory, which names it as long as it is there.
+    #[total]
+    pub fn slot(&self) -> u64
+        ensures { result ≡ self.now.at_index }
+    {
+        self.at_index
+    }
+
     /// The attribute byte.
     #[total]
     pub fn attributes(&self) -> u64
@@ -631,6 +639,22 @@ pub fn find_at(es: &[Entry], part: &[u8]) -> Result<(u64, u64, u64, u64), Error>
         i += 1;
     }
     Err(Error::NotFound)
+}
+
+/// The index of the first entry that a name gives, passing over "." and "..", or the number of entries.
+#[total]
+pub fn find_index(es: &[Entry], part: &[u8]) -> usize
+    ensures { result ≤ length es.now }
+    ensures found { (e : specs.Entry) → get_elem? es.now result ≡ Some e → specs.find es.now part.now ≡ Ok e }
+{
+    let mut i = 0;
+    while i < es.len() {
+        if !is_dot(&es[i]) && matches(&es[i], part) {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }
 
 /// Whether a directory has no entries but "." and "..".

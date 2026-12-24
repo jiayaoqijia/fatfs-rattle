@@ -82,7 +82,9 @@ let image = fs.device().contents();
 - **Errors**: `Io` (the device failed), `Boot(why)`, `Chain(n)` (a chain leaves the volume at cluster `n`), `Short(n)`
   (a chain ends before the size), `Loop(n)` (a directory's chain runs in a ring), `NotFound`, `IsDir`, `NotDir`, and for changes `Full`, `RootFull`,
   `Name`, `Exists`, `NotEmpty`, `IntoItself`, `TooBig`, `SmallTable`.
-- `MemDevice` holds the whole image in memory. For another place, implement the trait `Device` with its contracts.
+- `MemDevice` holds the whole image in memory. `FileDevice::open(path)` is an image file or a block device, with a copy in
+  memory: its writes go to the disk at once, and `flush` syncs. For another place, implement the trait `Device`.
+- To let any program use a volume, mount it: `sudo mount/fatfs-mount IMAGE FOLDER`, and `sudo umount FOLDER` to end.
 - There are no time stamps (new entries say January 1, 1980), no volume label, no partition table and no exFAT. The
   README lists what is missing.
 

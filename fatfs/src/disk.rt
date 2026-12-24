@@ -1,0 +1,66 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! A device on the disk: a file that holds an image, or a block device such as a USB stick or a partition of it.
+
+use crate::write::{fill, overwrite};
+use crate::{Device, Error};
+use std::os::unix::fs::FileExt;
+
+/// A file or a block device, with a copy of its bytes in memory. Reads come from the copy; a write goes to the file
+/// first and then to the copy. The contracts are about the copy: that the file holds the same is the operating system's
+/// part, and nothing else may write to it meanwhile.
+#[derive(Drop)]
+#[partial]
+pub struct FileDevice {
+    file: std::fs::File,
+    data: Vec<u8>,
+}
+
+impl Device for FileDevice {
+    ghost bytes = { λ it. it.data };
+    ghost log = { λ it. [] };
+    ghost faulty = { λ it. true };
+
+    #[total]
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    #[total]
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), Error> {
+        fill(&self.data, off as usize, buf);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), Error> {
+        if self.file.write_all_at(data, off).is_err() {
+            return Err(Error::Io);
+        }
+        overwrite(&mut self.data, off as usize, data);
+        Ok(())
+    }
+
+    #[unconfined]
+    #[partial]
+    fn sync(&mut self) -> Result<(), Error> {
+        if self.file.sync_data().is_err() {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+}
+
+impl FileDevice {
+    /// Opens the file or block device at `path` for reading and writing, and reads all of it into memory.
+    #[unconfined]
+    #[partial]
+    pub fn open(path: &str) -> std::io::Result<FileDevice> {
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut data)?;
+        Ok(FileDevice { file, data })
+    }
+}
