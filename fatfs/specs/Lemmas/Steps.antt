@@ -1,0 +1,282 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What follows from all the steps of a change by path together, on a volume whose directory and file share no cluster.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane
+from Rattle.fatfs.specs.Edit use
+    Created, CreatedDir, Cut, DroppedIn, Elsewhere, Extended, FreedOnly, Handle, Named, Removed, Renamed, ResizedIn, TableKept
+from Rattle.fatfs.specs.Entries use Entry, entries
+from Rattle.fatfs.specs.Lemmas.Change use count-drop, count-take, dir-chain, dir-region
+from Rattle.fatfs.specs.Lemmas.Data use Inside, bytes-append, bytes-length, bytes-same, put-outside, table-then-data
+from Rattle.fatfs.specs.Lemmas.Grow use ended
+from Rattle.fatfs.specs.Lemmas.Files use after_f, clusters-one, clusters-some
+from Rattle.fatfs.specs.Lemmas.Links use Links, in-range, chain-links, count-append, count-nil, links-chain, links-stay
+from Rattle.fatfs.specs.Lemmas.Store use data-others, data-table, held-facts, member
+from Rattle.fatfs.specs.Lemmas.Writes use roomy-fits, same-take-after, set-other, set-outside
+from Rattle.fatfs.specs.Read use File, dir_at, entries_at
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, clusters, in_volume, raw, top
+from Rattle.fatfs.specs.Tree use count, file_bytes, needed
+from Rattle.fatfs.specs.Write use
+    Bytes, DirHas, Held, Opened, Outside, Roomy, WrittenAll, dir_first, in_region, patch, put, set_entry
+from Rattle.fatfs.types use Error
+from native.List use get_or, length-take_of_le, take-append-drop, take-append_of_le
+from native.Nat use add-mul, div-add-mod', div-lt_iff_lt-mul, le-div_iff_mul-le, mod-lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A change of the table that leaves the entries of a directory's clusters leaves its bytes.
+pub dir-survives : (x y : List ℕ) (g : Geometry) (d : ℕ) (qs : List ℕ) → Sane g (length x) → DirHas x g d qs
+  → ((c : ℕ) → 0 < count c qs → raw y g c ≡ raw x g c) → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x y
+  → dir_at y g d ≡ dir_at x g d
+dir-survives x y g d qs s (inl h) k o =
+  dir-region y g d h.0
+    ∙ ap Ok (same-take-after g.fat_at (g.fat_at + g.copies * g.copy_size) x y g.root_at g.root_bytes o (s.20))
+    ∙ sym (dir-region x g d h.0)
+dir-survives x y g d qs s (inr h) k o =
+  let w = chain-links x g (dir_first g d) qs h.1 in
+  let c : chain y g (dir_first g d) ≡ Ok qs =
+    rw w.1.1 (links-chain y g (dir_first g d) w.1.0 w.0
+      (links-stay x y g (dir_first g d ∷ w.1.0) (λ z n. k z (subst (λ v. 0 < count z v) (sym w.1.1) n)) w.1.2)) in
+  let a : dir_at y g d ≡ Ok (bytes_of y g qs) = dir-chain y g d h.0 ∙ rw c refl in
+  let b : dir_at x g d ≡ Ok (bytes_of x g qs) = dir-chain x g d h.0 ∙ rw h.1 refl in
+  a ∙ ap Ok (bytes-same x y g qs (λ z n. table-then-data x y g z s o)) ∙ sym b
+
+-- A file has one list of clusters.
+pub held-one : (bs : List ℕ) (g : Geometry) (first : ℕ) (a b : List ℕ) → Held bs g first a → Held bs g first b → a ≡ b
+held-one bs g first a b (inl p) (inl q) = p.1 ∙ sym q.1
+held-one bs g first a b (inr p) (inr q) = cc (sym p ∙ q)
+held-one bs g first a b (inl p) (inr q) =
+  absurd (let w = (chain-links bs g first b q).0 in let r = in-range g first w in omega (r, p.0))
+held-one bs g first a b (inr p) (inl q) =
+  absurd (let w = (chain-links bs g first a p).0 in let r = in-range g first w in omega (r, q.0))
+
+-- Removing a file or directory: its entry is gone from the directory that held it, its clusters are free, and every
+-- cluster in use that is neither the directory's nor its own has the entry and the data that it had. The two may share
+-- no cluster, as on every good volume.
+pub removed-whole : (old new : List ℕ) (g : Geometry) (d : ℕ) (path : List ℕ) → Sane g (length old)
+  → (R : Removed old new g d path) → (ds : List ℕ) → DirHas old g R.0 ds → ((x : ℕ) → 0 < count x R.2 → count x ds ≡ 0)
+  → DroppedIn old new g R.0 R.1.at_index
+    × ((x : ℕ) → 0 < count x R.2 → raw new g x ≡ 0)
+    × ((x : ℕ) → in_volume g x ≡ true → count x ds ≡ 0 → count x R.2 ≡ 0 → raw old g x ≢ 0
+        → (raw new g x ≡ raw old g x) × (cluster_bytes new g x ≡ cluster_bytes old g x))
+removed-whole old new g d path s R ds h apart =
+  let d2 : ℕ = R.0 in
+  let e : Entry = R.1 in
+  let cs : List ℕ = R.2 in
+  let mid : List ℕ = R.3 in
+  let held : Held old g e.first cs = R.5 in
+  let K : TableKept old mid g d2 = R.8 in
+  let X : Extended old mid g d2 = R.9 in
+  let E : Elsewhere old mid g d2 = R.10 in
+  let F : FreedOnly mid new g cs = R.11 in
+  let sm : Sane g (length mid) = subst (Sane g) (sym E.0) s in
+  let w = X ds h in
+  let keep : (c : ℕ) → 0 < count c (ds ++ w.0) → raw new g c ≡ raw mid g c =
+    λ c n.
+      let v : (0 < count c ds) ⊎ (0 < count c w.0) = omega (count-append c ds w.0, n) in
+      let out : count c cs ≡ 0 =
+        let u : (count c cs ≡ 0) ⊎ (0 < count c cs) = omega in
+        elim u [
+          inl z ↦ z
+        | inr p ↦ absurd (elim v [
+            inl a ↦ omega (apart c p, a)
+          | inr a ↦ (held-facts old g e.first cs held).2 c p (w.2 c a) ]) ] in
+      F.0.1 c (inside c n) out in
+  let same : dir_at new g d2 ≡ dir_at mid g d2 = dir-survives mid new g d2 (ds ++ w.0) sm w.1 keep F.1 in
+  ( (λ es q.
+      let D = R.7 es q in
+      (D.0, ap (λ r. elim r [ Err x ↦ Err x | Ok b ↦ Ok (entries b (eqb g.kind 32)) ]) same ∙ D.1, D.2))
+  , F.0.0
+  , λ x i n m u.
+      ( F.0.1 x i m ∙ K ds h x i n u
+      , table-then-data mid new g x sm F.1 ∙ E.2 ds h x i n u ) )
+  where
+    inside : (c : ℕ) → 0 < count c (ds ++ (R.9 ds h).0) → in_volume g c ≡ true
+    inside c n = go (R.9 ds h).1
+      where
+        go : DirHas R.3 g R.0 (ds ++ (R.9 ds h).0) → in_volume g c ≡ true
+        go (inl p) = absurd (omega (ap (count c) p.1, count-nil c, n))
+        go (inr p) = (held-facts R.3 g (dir_first g R.0) (ds ++ (R.9 ds h).0) (inr p.1)).0 c n
+
+-- ---- What was written is what is read
+
+pub links-first : (bs : List ℕ) (g : Geometry) (n : ℕ) (t : List ℕ) (k : ℕ) → Links bs g (n ∷ t) → k < length (n ∷ t)
+  → clusters bs g n (suc k) ≡ Ok (take (suc k) (n ∷ t))
+unfolding Links
+links-first bs g n t zero h l = clusters-one bs g n
+links-first bs g n [] (suc k) h l = absurd (omega l)
+links-first bs g n (y ∷ r) (suc k) h l =
+  clusters-some bs g n k y h.0 ∙ ap (after_f n) (links-first bs g y r k h.1 (omega l))
+
+-- The bytes that the tree gives for an entry whose first cluster and size a file has.
+pub held-reads : (bs : List ℕ) (g : Geometry) (first size : ℕ) (cs : List ℕ) (e : Entry) → Sane g (length bs)
+  → Held bs g first cs → size ≤ length cs * g.cluster → e.first ≡ first → e.size ≡ size
+  → file_bytes bs g e ≡ Ok (take size (bytes_of bs g cs))
+held-reads bs g first zero cs e s h l a b = rw b refl
+held-reads bs g first (suc n) cs e s (inl h) l a b =
+  absurd (let z : length cs * g.cluster ≡ 0 * g.cluster = ap (λ v. length v * g.cluster) h.1 in omega (l, z))
+held-reads bs g first (suc n) cs e s (inr h) l a b =
+  let c512 : 512 ≤ g.cluster = grind (s.0, s.2, s.4) in
+  let w = chain-links bs g first cs h in
+  let size : ℕ = suc n in
+  let q : ℕ = needed g size in
+  let q1 : 1 ≤ q = (le-div_iff_mul-le {k = g.cluster} {x = 1} {y = size + g.cluster - 1} (omega c512)).1 omega in
+  let ql : q < length cs + 1 =
+    (div-lt_iff_lt-mul {k = g.cluster} {x = size + g.cluster - 1} {y = length cs + 1} (omega c512)).1
+      (omega (l, add-mul (length cs) 1 g.cluster, c512)) in
+  let le1 : length cs ≡ length (first ∷ w.1.0) = ap length w.1.1 in
+  let eq : suc (q - 1) ≡ q = omega q1 in
+  let C : clusters bs g first q ≡ Ok (take q cs) =
+    ap (clusters bs g first) (sym eq) ∙ links-first bs g first w.1.0 (q - 1) w.1.2 (omega (ql, q1, le1))
+      ∙ ap Ok (ap (λ k. take k (first ∷ w.1.0)) eq ∙ ap (take q) (sym w.1.1)) in
+  let H = held-facts bs g first cs (inr h) in
+  let split_at : cs ≡ take q cs ++ drop q cs = sym (take-append-drop q cs) in
+  let it : Inside g (take q cs) = λ x c. H.0 x (count-take x cs q c) in
+  let lt : length (bytes_of bs g (take q cs)) ≡ q * g.cluster =
+    bytes-length bs g (take q cs) s it ∙ ap (λ v. v * g.cluster) (length-take_of_le q cs (omega ql)) in
+  let enough : size ≤ q * g.cluster = ceil size g.cluster (omega c512) in
+  let same : take size (bytes_of bs g cs) ≡ take size (bytes_of bs g (take q cs)) =
+    ap (λ v. take size (bytes_of bs g v)) split_at ∙ ap (take size) (bytes-append bs g (take q cs) (drop q cs))
+      ∙ take-append_of_le size (bytes_of bs g (take q cs)) (bytes_of bs g (drop q cs)) (omega (enough, lt)) in
+  let z : eqb (suc n) 0 ≡ false = grind in
+  rw (a, b, z, w.0, C) (ap Ok (sym same))
+  where
+    ceil : (x c : ℕ) → 1 ≤ c → x ≤ (x + c - 1) / c * c
+    ceil x c p =
+      let d = div-add-mod' (x + c - 1) c in
+      let m : (x + c - 1) % c < c = mod-lt (x + c - 1) p in
+      omega (d, m)
+
+-- A file whose clusters are not the directory's keeps its clusters and its bytes when only the directory changes.
+pub file-stays : (old new : List ℕ) (g : Geometry) (d first : ℕ) (ds cs : List ℕ) → TableKept old new g d → Elsewhere old new g d
+  → DirHas old g d ds → Held old g first cs → ((x : ℕ) → 0 < count x cs → count x ds ≡ 0)
+  → Held new g first cs × (bytes_of new g cs ≡ bytes_of old g cs)
+file-stays old new g d first ds cs K E D h apart =
+  let H = held-facts old g first cs h in
+  ( go h
+  , bytes-same old new g cs (λ x c. E.2 ds D x (H.0 x c) (apart x c) (H.2 x c)) )
+  where
+    go : Held old g first cs → Held new g first cs
+    go (inl p) = inl p
+    go (inr p) =
+      let w = chain-links old g first cs p in
+      let H = held-facts old g first cs (inr p) in
+      inr (rw w.1.1 (links-chain new g first w.1.0 w.0
+        (links-stay old new g (first ∷ w.1.0)
+          (λ x c. let k : 0 < count x cs = subst (λ v. 0 < count x v) (sym w.1.1) c in K ds D x (H.0 x k) (apart x k) (H.2 x k))
+          w.1.2)))
+
+-- `write_all` and then `save`: an entry with the first cluster and size that `save` wrote reads as the bytes that the
+-- file had, with the written ones over them or after them. The file and its directory may share no cluster.
+pub write-then-read : (old mid new : List ℕ) (g : Geometry) (dir : ℕ) (f f2 : File) (d ds cs : List ℕ) (e : Entry)
+  → Sane g (length new) → WrittenAll old g f d mid f2 → Held old g f.first cs → f.size ≤ length cs * g.cluster
+  → TableKept mid new g dir → Elsewhere mid new g dir → DirHas mid g dir ds
+  → ((x : ℕ) → 0 < count x ds → (raw mid g x ≡ raw old g x) × (raw old g x ≢ 0) × (count x cs ≡ 0))
+  → e.first ≡ f2.first → e.size ≡ f2.size
+  → file_bytes new g e ≡ Ok (patch (take f.size (bytes_of old g cs)) f.pos d)
+write-then-read old mid new g dir f f2 d ds cs e s W h z K E D apart a b =
+  let w = W.2 cs h z in
+  let all : List ℕ = cs ++ w.0 in
+  let out : (x : ℕ) → 0 < count x all → count x ds ≡ 0 =
+    λ x c.
+      let u : (count x ds ≡ 0) ⊎ (0 < count x ds) = omega in
+      elim u [
+        inl q ↦ q
+      | inr q ↦
+          let p = apart x q in
+          absurd (p.1 (w.4 x (omega (count-append x cs w.0, c, p.2)))) ] in
+  let S = file-stays mid new g dir f2.first ds all K E D w.1 out in
+  held-reads new g f2.first f2.size all e s S.0 w.2 a b ∙ ap (λ v. Ok (take f2.size v)) S.1 ∙ ap Ok w.3
+
+-- ---- What everything else keeps, for each change by path that went well
+
+-- Cluster `x` has the entry in the table and the data that it had.
+abbrev pub Same : List ℕ → List ℕ → Geometry → ℕ → Type 0
+Same old new g x = (raw new g x ≡ raw old g x) × (cluster_bytes new g x ≡ cluster_bytes old g x)
+
+pub same-then : (a b c : List ℕ) (g : Geometry) (x : ℕ) → Same a b g x → Same b c g x → Same a c g x
+same-then a b c g x p q = (q.0 ∙ p.0, q.1 ∙ p.1)
+
+-- A cluster in use that is not the directory's, through a change of the directory: it is still in use, and still not the
+-- directory's.
+pub past-dir : (old new : List ℕ) (g : Geometry) (d x : ℕ) (ds : List ℕ) → TableKept old new g d → Elsewhere old new g d
+  → DirHas old g d ds → in_volume g x ≡ true → count x ds ≡ 0 → raw old g x ≢ 0
+  → Same old new g x × (raw new g x ≢ 0)
+past-dir old new g d x ds K E h i n u =
+  let k = K ds h x i n u in ((k, E.2 ds h x i n u), λ z. u (sym k ∙ z))
+
+pub created-others : (old new : List ℕ) (g : Geometry) (d : ℕ) (path : List ℕ) (h : Handle) → Created old new g d path h
+  → (ds : List ℕ) → DirHas old g h.dir ds → (x : ℕ) → in_volume g x ≡ true → count x ds ≡ 0 → raw old g x ≢ 0 → Same old new g x
+created-others old new g d path h C ds D x i n u = (past-dir old new g h.dir x ds C.4 C.6 D i n u).0
+
+-- `create_dir`: the new cluster was free, so no cluster in use is it.
+pub made-dir-others : (old new : List ℕ) (g : Geometry) (d : ℕ) (path : List ℕ) (m : ℕ) → Opened old g → Roomy g
+  → (C : CreatedDir old new g d path m) → (ds : List ℕ) → DirHas C.3 g C.0 ds → (x : ℕ) → in_volume g x ≡ true
+  → count x ds ≡ 0 → raw old g x ≢ 0 → Same old new g x
+made-dir-others old new g d path m o r C ds D x i n u =
+  let mid : List ℕ = C.3 in
+  let b : List ℕ = C.2 in
+  let im : in_volume g m ≡ true = C.5 in
+  let x1 : List ℕ = set_entry old g m (top g) in
+  let E = ended old g m o.1 o.2 r im in
+  let fm = roomy-fits g (length old) m o.1 r im in
+  let O1 = set-outside old g m (top g) o.1 fm.1 in
+  let s1 : Sane g (length x1) = subst (Sane g) (sym O1.0) o.1 in
+  let nm : x ≢ m = λ q. u (ap (raw old g) q ∙ C.6) in
+  let P = put-outside x1 b g m 0 s1 im (omega C.7) in
+  let a : Same old x1 g x = (E.2 x i nm, table-then-data old x1 g x o.1 O1) in
+  let c : Same x1 (put x1 g m 0 b) g x = (data-table x1 (put x1 g m 0 b) g m s1 r P x i, data-others x1 (put x1 g m 0 b) g m x im i nm P) in
+  let e : Same old mid g x = subst (λ v. Same old v g x) (sym C.9) (same-then old x1 (put x1 g m 0 b) g x a c) in
+  same-then old mid new g x e (past-dir mid new g C.0 x ds C.11 C.13 D i n (λ z. u (sym e.0 ∙ z))).0
+
+-- `truncate`: the clusters that are neither the file's nor its directory's.
+pub cut-others : (old new : List ℕ) (g : Geometry) (h h2 : Handle) → Opened old g → Roomy g → Cut old new g h h2
+  → (cs : List ℕ) → Held old g h.file.first cs → (ds : List ℕ) → DirHas old g h.dir ds
+  → (x : ℕ)
+  → in_volume g x ≡ true → count x ds ≡ 0 → count x cs ≡ 0 → raw old g x ≢ 0 → Same old new g x
+cut-others old new g h h2 o r (inl C) cs H ds D x i n m u = rw C.1 (refl, refl)
+cut-others old new g h h2 o r (inr C) cs H ds D x i n m u =
+  let cs2 : List ℕ = C.0 in
+  let k : ℕ = C.1 in
+  let x1 : List ℕ = C.2 in
+  let x2 : List ℕ = C.3 in
+  let m2 : count x cs2 ≡ 0 = ap (count x) (held-one old g h.file.first cs2 cs C.5 H) ∙ m in
+  let P = past-dir old x1 g h.dir x ds C.11 C.13 D i n u in
+  let s1 : Sane g (length x1) = subst (Sane g) (sym C.13.0) o.1 in
+  let step2 : Same x1 x2 g x × (length x2 ≡ length x1) =
+    elim C.15 [
+      inl q ↦ rw q.1 ((refl, refl), refl)
+    | inr q ↦
+        let c : ℕ = get_or cs2 (k - 1) 0 in
+        let kc : 0 < count c cs2 = member cs2 (k - 1) c (omega (q.0, C.6)) refl in
+        let ic : in_volume g c ≡ true = (held-facts old g h.file.first cs2 C.5).0 c kc in
+        let f = roomy-fits g (length x1) c s1 r ic in
+        let O = set-outside x1 g c (top g) s1 f.1 in
+        let nc : x ≢ c = λ z. absurd (omega (m2, kc, ap (λ v. count v cs2) z)) in
+        rw q.1
+          ( ( set-other x1 g c (top g) x C.14 s1 f.1 (roomy-fits g (length x1) x s1 r i).1 omega nc
+            , table-then-data x1 (set_entry x1 g c (top g)) g x s1 O )
+          , O.0 ) ] in
+  let F = C.16 in
+  let s2 : Sane g (length x2) = subst (Sane g) (sym step2.1) s1 in
+  let md : count x (drop k cs2) ≡ 0 =
+    let v : (count x (drop k cs2) ≡ 0) ⊎ (0 < count x (drop k cs2)) = omega in
+    elim v [ inl z ↦ z | inr p ↦ absurd (omega (count-drop x cs2 k p, m2)) ] in
+  same-then old x1 new g x P.0 (same-then x1 x2 new g x step2.0 (F.0.1 x i md, table-then-data x2 new g x s2 F.1))
+
+-- `rename`: the clusters that are neither directory's, nor the moved directory's own.
+pub renamed-others : (old new : List ℕ) (g : Geometry) (d : ℕ) (path : List ℕ) (d3 : ℕ) (to : List ℕ)
+  → (R : Renamed old new g d path d3 to) → (d4s d2s own : List ℕ) → DirHas old g R.1 d4s → DirHas R.4 g R.0 d2s
+  → DirHas R.5 g R.3.first own → (x : ℕ) → in_volume g x ≡ true → count x d4s ≡ 0 → count x d2s ≡ 0 → count x own ≡ 0
+  → raw old g x ≢ 0 → Same old new g x
+renamed-others old new g d path d3 to R d4s d2s own D4 D2 Do x i a b c u =
+  let A = past-dir old R.4 g R.1 x d4s R.9.1 R.9.0 D4 i a u in
+  let B = past-dir R.4 R.5 g R.0 x d2s R.11.1 R.11.0 D2 i b A.1 in
+  let two : Same old R.5 g x = same-then old R.4 R.5 g x A.0 B.0 in
+  elim R.12 [
+    inl q ↦ subst (λ v. Same old v g x) (sym q) two
+  | inr q ↦ same-then old R.5 new g x two (past-dir R.5 new g R.3.first x own q.2.1 q.2.0 Do i c B.1).0 ]

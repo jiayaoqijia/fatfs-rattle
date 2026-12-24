@@ -1,0 +1,258 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a write leaves: the bytes of the device with some of them replaced, and its history with one more event; and
+-- what a change of one entry of the table is, in every copy of the table that the volume keeps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, at, le, volume
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, in_volume, raw, top
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.types use Error, Event, Full, Io, Sync, Write
+from Rattle.fatfs.specs.Read use File, Tracks
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, leb, ltb
+from RattleGenerated.Prelude use max, min
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- The device
+
+-- The bytes `bs` with `d` over those from `off` on.
+abbrev pub patch : List ℕ → ℕ → List ℕ → List ℕ
+patch bs off d = take off bs ++ (d ++ drop (off + length d) bs)
+
+-- Every element is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes bs = (i : ℕ) → at bs i < 256
+
+-- What stays true of a volume that is open.
+abbrev pub Opened : List ℕ → Geometry → Type 0
+Opened bs g = (volume bs ≡ Ok g) × Sane g (length bs) × Bytes bs
+
+-- `new` is `old` but for the bytes from `a` up to `b`.
+abbrev pub Outside : ℕ → ℕ → List ℕ → List ℕ → Type 0
+Outside a b old new = (length new ≡ length old) × ((i : ℕ) → (i < a) ⊎ (b ≤ i) → at new i ≡ at old i)
+
+-- What a write of `d` at `off` leaves of the bytes `old` and the history `l`.
+abbrev pub Wrote : List ℕ → List Event → Bool → ℕ → List ℕ → Result ⊤ Error → List ℕ → List Event → Type 0
+Wrote old l faulty off d (Ok _) new l2 = (new ≡ patch old off d) × (l2 ≡ l ++ (Write off d ∷ []))
+Wrote old l faulty off d (Err e) new l2 =
+  (faulty ≡ true) × (e ≡ Io) × Outside off (off + length d) old new × (l2 ≡ l ++ (Write off d ∷ []))
+
+abbrev pub Synced : List ℕ → List Event → Bool → Result ⊤ Error → List ℕ → List Event → Type 0
+Synced old l faulty (Ok _) new l2 = (new ≡ old) × (l2 ≡ l ++ (Sync ∷ []))
+Synced old l faulty (Err e) new l2 = (faulty ≡ true) × (e ≡ Io) × (new ≡ old) × (l2 ≡ l)
+
+-- The `n` bytes of `v`, the least significant first.
+unfoldable pub to_le : ℕ → ℕ → List ℕ
+to_le zero v = []
+to_le (suc n) v = v % 256 ∷ to_le n (v / 256)
+
+-- ---- One entry of the table
+
+-- Where the entry of cluster `n` is in a copy of the table, and how many bytes hold it. In FAT12 the entries of an
+-- even cluster and the next one share a byte.
+abbrev pub place : Geometry → ℕ → ℕ
+place g n = cond (eqb g.kind 12) (n + n / 2) (cond (eqb g.kind 16) (2 * n) (4 * n))
+
+abbrev pub width : Geometry → ℕ
+width g = cond (eqb g.kind 12) 2 (cond (eqb g.kind 16) 2 4)
+
+-- Whether the entry of cluster `n` lies in the table: a boot sector may give a table too small for its clusters.
+abbrev pub Fits : Geometry → ℕ → Type 0
+Fits g n = place g n + width g ≤ g.copy_size
+
+-- The table has an entry for every cluster.
+abbrev pub Roomy : Geometry → Type 0
+Roomy g = Fits g (g.clusters + 1)
+
+-- The number in those bytes, `old` before, once the entry is `v`: a neighbour's bits stay, and the top 4 of FAT32.
+abbrev pub merge : Geometry → ℕ → ℕ → ℕ → ℕ
+merge g n old v =
+  cond (eqb g.kind 12) (cond (eqb (n % 2) 0) (old / 4096 * 4096 + v) (old % 16 + v * 16)) (
+  cond (eqb g.kind 16) v (old / 268435456 * 268435456 + v))
+
+-- The bytes to write for that, at `o` on the device.
+abbrev pub entry_data : List ℕ → Geometry → ℕ → ℕ → ℕ → List ℕ
+entry_data bs g n v o = to_le (width g) (merge g n (le bs o (width g)) v)
+
+abbrev pub slot_at : Geometry → ℕ → ℕ → ℕ
+slot_at g n c = g.fat_at + c * g.copy_size + place g n
+
+-- The device once the entry of cluster `n` is `v` in the first `k` copies of the table, and in all of them.
+unfoldable pub set_copies : List ℕ → Geometry → ℕ → ℕ → ℕ → List ℕ
+set_copies bs g n v zero = bs
+set_copies bs g n v (suc c) =
+  let b : List ℕ = set_copies bs g n v c in
+  patch b (slot_at g n c) (entry_data b g n v (slot_at g n c))
+
+abbrev pub set_entry : List ℕ → Geometry → ℕ → ℕ → List ℕ
+set_entry bs g n v = set_copies bs g n v g.copies
+
+-- The writes that do it, in order: the table in use first.
+unfoldable pub set_events : List ℕ → Geometry → ℕ → ℕ → ℕ → List Event
+set_events bs g n v zero = []
+set_events bs g n v (suc c) =
+  set_events bs g n v c
+    ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
+
+-- What a change of the entry leaves. If the device fails, only bytes of the table may have changed.
+abbrev pub Stored : List ℕ → List Event → Bool → Geometry → ℕ → ℕ → Result ⊤ Error → List ℕ → List Event → Type 0
+Stored old l faulty g n v (Ok _) new l2 = (new ≡ set_entry old g n v) × (l2 ≡ l ++ set_events old g n v g.copies)
+Stored old l faulty g n v (Err e) new l2 = (faulty ≡ true) × (e ≡ Io)
+
+-- ---- Free clusters
+
+-- What the search for a free cluster from `a` on, before `b`, gives.
+abbrev pub Found : List ℕ → Geometry → Bool → ℕ → ℕ → Result (Option ℕ) Error → Type 0
+Found bs g faulty a b (Err e) = (faulty ≡ true) × (e ≡ Io)
+Found bs g faulty a b (Ok none) = (m : ℕ) → a ≤ m → m < b → raw bs g m ≢ 0
+Found bs g faulty a b (Ok (some m)) = (in_volume g m ≡ true) × (raw bs g m ≡ 0)
+
+-- What taking a free cluster leaves: the cluster was free, and is now the end of a chain. No cluster is taken if none
+-- is free, or if the device fails; then bytes of the table may have changed.
+abbrev pub Taken : List ℕ → Geometry → Bool → Result ℕ Error → List ℕ → Type 0
+Taken old g faulty (Ok m) new = (in_volume g m ≡ true) × (raw old g m ≡ 0) × (new ≡ set_entry old g m (top g))
+Taken old g faulty (Err e) new =
+  ((e ≡ Full) × (new ≡ old) × ((m : ℕ) → in_volume g m ≡ true → raw old g m ≢ 0)) ⊎ ((faulty ≡ true) × (e ≡ Io))
+
+-- The same, and the cluster is linked after `last`.
+abbrev pub Linked : List ℕ → Geometry → Bool → ℕ → Result ℕ Error → List ℕ → Type 0
+Linked old g faulty last (Ok m) new =
+  (in_volume g m ≡ true) × (raw old g m ≡ 0) × (new ≡ set_entry (set_entry old g m (top g)) g last m)
+Linked old g faulty last (Err e) new = Taken old g faulty (Err e) new
+
+-- ---- Files
+
+-- The clusters of a file: none, for a file that has no first one, or its whole chain.
+abbrev pub Held : List ℕ → Geometry → ℕ → List ℕ → Type 0
+Held bs g first cs = ((first ≡ 0) × (cs ≡ [])) ⊎ (chain bs g first ≡ Ok cs)
+
+-- The device once `d` is at `off` in cluster `n`.
+abbrev pub put : List ℕ → Geometry → ℕ → ℕ → List ℕ → List ℕ
+put bs g n off d = patch bs (g.data_at + (n - 2) * g.cluster + off) d
+
+-- Of the clusters outside `cs`, the table and the data are as before.
+abbrev pub Apart : List ℕ → List ℕ → Geometry → List ℕ → Type 0
+Apart old new g cs =
+  (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0
+    → (raw new g x ≡ raw old g x) × (cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- No cluster of the volume is free.
+abbrev pub NoneFree : List ℕ → Geometry → Type 0
+NoneFree bs g = (x : ℕ) → in_volume g x ≡ true → raw bs g x ≢ 0
+
+-- What finding the cluster at index `k` of a file leaves, when it takes a cluster if the chain ends just before `k`:
+-- the file has the clusters it had and those, which were free, and no other entry of the table changes. Only a device
+-- that fails can leave a change behind an error.
+abbrev pub Placed : List ℕ → Geometry → Bool → File → ℕ → Result ℕ Error → List ℕ → File → Type 0
+Placed old g faulty f k (Ok c) new f2 =
+  (in_volume g c ≡ true)
+  × ((cs : List ℕ) → Held old g f.first cs →
+      (more : List ℕ) × Held new g f2.first (cs ++ more) × (k < length (cs ++ more)) × (get_or (cs ++ more) k 0 ≡ c)
+      × ((x : ℕ) → 0 < count x more → raw old g x ≡ 0)
+      × ((x : ℕ) → in_volume g x ≡ true → count x (cs ++ more) ≡ 0 → raw new g x ≡ raw old g x))
+Placed old g faulty f k (Err e) new f2 = ((new ≡ old) ⊎ (faulty ≡ true)) × (e ≡ Full → NoneFree old g)
+
+-- What a write of `d` at a file's position leaves. It writes up to the end of the cluster that the position is in, and
+-- the position moves past that. If the file's chain is whole, the file then has the clusters it had, and maybe one that
+-- was free; its bytes are those it had, with the written ones over them or after them; and of all other clusters
+-- the table and the data are as before.
+abbrev pub Written : List ℕ → Geometry → Bool → File → List ℕ → Result ℕ Error → List ℕ → File → Type 0
+Written old g faulty f d (Ok n) new f2 =
+  (n ≡ min (length d) (g.cluster - f.pos % g.cluster)) × (f2.pos ≡ f.pos + n) × (f2.size ≡ max f.size (f.pos + n))
+  × ((cs : List ℕ) → Held old g f.first cs → f.size ≤ length cs * g.cluster →
+      (more : List ℕ) × Held new g f2.first (cs ++ more) × (f2.size ≤ length (cs ++ more) * g.cluster)
+      × (take f2.size (bytes_of new g (cs ++ more)) ≡ patch (take f.size (bytes_of old g cs)) f.pos (take n d))
+      × ((x : ℕ) → 0 < count x more → raw old g x ≡ 0) × Apart old new g (cs ++ more))
+Written old g faulty f d (Err e) new f2 =
+  (f2.pos ≡ f.pos) × (f2.size ≡ f.size) × ((new ≡ old) ⊎ (faulty ≡ true)) × (e ≡ Full → NoneFree old g)
+
+-- Whatever happens, the root directory of FAT12 and FAT16 and the data of other files' clusters are as before.
+abbrev pub Spared : List ℕ → List ℕ → Geometry → ℕ → Type 0
+Spared old new g first =
+  (length new ≡ length old) × ((i : ℕ) → g.root_at ≤ i → i < g.data_at → at new i ≡ at old i)
+  × ((cs : List ℕ) → Held old g first cs → (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → raw old g x ≢ 0
+      → cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- ---- Clusters of one owner
+
+-- A change of the data in the clusters `cs` only: everything before the data is as it was, the table among it, and
+-- so is every other cluster.
+abbrev pub OnlyIn : List ℕ → List ℕ → Geometry → List ℕ → Type 0
+OnlyIn old new g cs =
+  (length new ≡ length old) × ((i : ℕ) → i < g.data_at → at new i ≡ at old i)
+  × ((x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- Clusters of the volume, none of them twice.
+abbrev pub Sound : Geometry → List ℕ → Type 0
+Sound g cs = ((x : ℕ) → 0 < count x cs → in_volume g x ≡ true) × ((x : ℕ) → count x cs ≤ 1)
+
+-- ---- Directories
+
+-- The root directory of FAT12 and FAT16 has a region of its own; every other directory has a chain.
+abbrev pub in_region : Geometry → ℕ → Bool
+in_region g d = eqb d 0 && not (eqb g.kind 32)
+
+abbrev pub dir_first : Geometry → ℕ → ℕ
+dir_first g d = cond (eqb d 0) g.root_cluster d
+
+-- The clusters of the directory at `d`.
+abbrev pub DirHas : List ℕ → Geometry → ℕ → List ℕ → Type 0
+DirHas bs g d cs =
+  ((in_region g d ≡ true) × (cs ≡ [])) ⊎ ((in_region g d ≡ false) × (chain bs g (dir_first g d) ≡ Ok cs))
+
+-- A change of the bytes of the directory at `d` only: the boot sector, the table, and the clusters of all others are as
+-- they were, and so is the root's region if `d` is another directory.
+abbrev pub DirOnly : List ℕ → List ℕ → Geometry → ℕ → Type 0
+DirOnly old new g d =
+  (length new ≡ length old) × ((i : ℕ) → i < g.root_at → at new i ≡ at old i)
+  × (in_region g d ≡ false → (i : ℕ) → i < g.data_at → at new i ≡ at old i)
+  × ((cs : List ℕ) → DirHas old g d cs → (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0
+      → cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- The directory at `d` has one more cluster, which was free, with zeros in it; nothing else changes.
+abbrev pub DirGrown : List ℕ → List ℕ → Geometry → ℕ → Type 0
+DirGrown old new g d =
+  (cs : List ℕ) → DirHas old g d cs →
+    (m : ℕ) × DirHas new g d (cs ++ (m ∷ [])) × (in_volume g m ≡ true) × (raw old g m ≡ 0)
+    × (bytes_of new g (cs ++ (m ∷ [])) ≡ bytes_of old g cs ++ replicate g.cluster 0)
+    × Apart old new g (cs ++ (m ∷ []))
+
+-- The clusters of the list are free, and the table is as before for all others.
+abbrev pub Freed : List ℕ → List ℕ → Geometry → List ℕ → Type 0
+Freed old new g cs =
+  ((x : ℕ) → 0 < count x cs → raw new g x ≡ 0)
+  × ((x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → raw new g x ≡ raw old g x)
+
+-- Whatever happens, the root's region and the data of the clusters in use that are not the directory's are as before.
+abbrev pub DirSpared : List ℕ → List ℕ → Geometry → ℕ → Type 0
+DirSpared old new g d =
+  (length new ≡ length old) × ((i : ℕ) → g.root_at ≤ i → i < g.data_at → at new i ≡ at old i)
+  × ((cs : List ℕ) → DirHas old g d cs → (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → raw old g x ≢ 0
+      → cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- What writing all of `d` leaves, a cluster at a time, when it goes well.
+abbrev pub WrittenAll : List ℕ → Geometry → File → List ℕ → List ℕ → File → Type 0
+WrittenAll old g f d new f2 =
+  (f2.pos ≡ f.pos + length d) × (f2.size ≡ max f.size (f.pos + length d))
+  × ((cs : List ℕ) → Held old g f.first cs → f.size ≤ length cs * g.cluster →
+      (more : List ℕ) × Held new g f2.first (cs ++ more) × (f2.size ≤ length (cs ++ more) * g.cluster)
+      × (take f2.size (bytes_of new g (cs ++ more)) ≡ patch (take f.size (bytes_of old g cs)) f.pos d)
+      × ((x : ℕ) → 0 < count x more → raw old g x ≡ 0) × Apart old new g (cs ++ more))
+
+-- An open file can be read and written: the cluster it keeps is its own, and its position is in it or at its end.
+abbrev pub Usable : List ℕ → Geometry → File → Type 0
+Usable bs g f = Tracks bs g f × (f.pos ≤ f.size)
+
+-- The same for writing all of the data: whatever happens, for a file whose clusters `cs` are enough for its size.
+abbrev pub SparedAll : List ℕ → List ℕ → Geometry → File → Type 0
+SparedAll old new g f =
+  (length new ≡ length old) × ((i : ℕ) → g.root_at ≤ i → i < g.data_at → at new i ≡ at old i)
+  × ((cs : List ℕ) → Held old g f.first cs → f.size ≤ length cs * g.cluster → (x : ℕ) → in_volume g x ≡ true
+      → count x cs ≡ 0 → raw old g x ≢ 0 → cluster_bytes new g x ≡ cluster_bytes old g x)

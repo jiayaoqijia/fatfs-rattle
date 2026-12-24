@@ -6,4 +6,12 @@
 -- and a read at any position of a file that the tree holds gives the tree's bytes there.
 
 pub mod Dirs
+pub mod Data
+pub mod Edits
+pub mod Change
 pub mod Files
+pub mod Grow
+pub mod Links
+pub mod Steps
+pub mod Store
+pub mod Writes

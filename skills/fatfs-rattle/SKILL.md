@@ -1,15 +1,15 @@
 ---
 name: fatfs-rattle
-description: "Use fatfs-rattle, a proved port of the Rust crate `fatfs` for Rattle: FAT12, FAT16 and FAT32 volumes with long names, read from a device of bytes. Use when Rattle code (.rt files) needs to list or read the files of a FAT image, a USB stick or an SD card, when the bytes may come from anyone, or when porting Rust code that reads with `fatfs`."
+description: "Use fatfs-rattle, a proved port of the Rust crate `fatfs` for Rattle: FAT12, FAT16 and FAT32 volumes with long names, read and written on a device of bytes. Use when Rattle code (.rt files) needs to list, read, make, change or remove files on a FAT image, a USB stick or an SD card, when the bytes may come from anyone, or when porting Rust code that uses `fatfs`."
 license: GPL-3.0-only
 ---
 
 # fatfs-rattle
 
-Reads FAT12, FAT16 and FAT32 volumes with long names: the directories, the files by path, and the bytes of each file.
-Every function gives exactly what a definition over the device's bytes gives, for any bytes, and that is proved. On
-any bytes it ends with an error or an answer, never a panic, a read outside the device or an endless loop. There is no
-writing yet.
+Reads and writes FAT12, FAT16 and FAT32 volumes with long names: the directories, the files by path, and the bytes of
+each file. Every reading function gives exactly what a definition over the device's bytes gives, for any bytes, and that is proved. On
+any bytes it ends with an error or an answer, never a panic, a read outside the device or an endless loop. The writing
+functions have contracts that say what changes and what doesn't. None says anything about a crash.
 
 ## Set up
 
@@ -53,6 +53,26 @@ f.seek(0);                                                // clamps to the size;
 let free = fs.stats()?;                                   // free clusters
 ```
 
+To change a volume:
+
+```rattle
+fs.create_dir(&root, b"Logs")?;                           // Exists, Name, NotFound, Full, RootFull
+let mut h = fs.create_file(&root, b"Logs/today.txt")?;    // or fs.open_rw(&root, path)? for one that is there
+fs.write_all(&mut h, data)?;                              // at the position; TooBig, Full
+fs.save(&mut h)?;                                         // needed: writes the size to the directory
+h.seek(10); fs.truncate(&mut h)?;                         // ends the file at the position, saves too
+fs.rename(&root, b"a.txt", &root, b"Logs/b.txt")?;        // never replaces: Exists; IntoItself
+fs.remove(&root, b"old")?;                                // a file or an empty directory: NotEmpty
+fs.flush()?;                                              // FAT32's count of free clusters, and a sync
+let image = fs.device().contents();
+```
+
+- **Call `save` after `write_all`**, or the file keeps its old size and `fsck.fat` finds lost clusters.
+- **`write_all` requires `Usable`** of the handle's file: `Tracks` on this volume, and a position within the size. A new
+  handle has it (`fresh`), and `write_all` keeps it (`kept`). After any other change of the volume, call `h.forget()`,
+  whose result tracks on every volume.
+- Making n files in one directory costs time in proportion to n², since each change reads the whole directory.
+
 - **Paths** are split at `/`, and empty parts are passed over, so `/a//b` is `a/b`. `.` and `..` are not steps of a
   path. Names match their long or their short name, ignoring the case of ASCII letters only.
 - **`read` gives at most one cluster's bytes.** Loop until it gives an empty vector. Each call costs one step of the
@@ -60,10 +80,11 @@ let free = fs.stats()?;                                   // free clusters
 - **The kind of FAT** is decided as Linux decides it: FAT32 if the 16-bit count of sectors per FAT is 0, otherwise
   FAT12 below 4085 clusters and FAT16 above.
 - **Errors**: `Io` (the device failed), `Boot(why)`, `Chain(n)` (a chain leaves the volume at cluster `n`), `Short(n)`
-  (a chain ends before the size), `Loop(n)` (a directory's chain runs in a ring), `NotFound`, `IsDir`, `NotDir`.
+  (a chain ends before the size), `Loop(n)` (a directory's chain runs in a ring), `NotFound`, `IsDir`, `NotDir`, and for changes `Full`, `RootFull`,
+  `Name`, `Exists`, `NotEmpty`, `IntoItself`, `TooBig`, `SmallTable`.
 - `MemDevice` holds the whole image in memory. For another place, implement the trait `Device` with its contracts.
-- There is no writing, no time stamps, no volume label, no partition table and no exFAT. The README lists what is
-  missing.
+- There are no time stamps (new entries say January 1, 1980), no volume label, no partition table and no exFAT. The
+  README lists what is missing.
 
 ## Prove with it
 
@@ -88,6 +109,8 @@ and `size`, and a `File` as a `File` with `first`, `size` and `pos`. A `MemDevic
 |:--|:--|
 | `fs.iter(&d)` | `known.iter.ensures.value : Got (faulty fs.0) result (entries_at (bytes fs.0) fs.1 d)` |
 | `fs.read(&mut f, n)` | `ensures.value`, the same with `read_file … f.old.first f.old.size f.old.pos n`; `kept`: `Tracks` of `f.new` |
+| `fs.write_all(&mut h, d)` | `ensures.written` : `WrittenAll` if `Ok`; `ensures.kept` : `Usable`; `ensures.spared`, also after an error |
+| `fs.save(&mut h)`, `fs.remove(…)`, … | `ensures.done` : `ResizedIn`, `Removed`, `Created`, `CreatedDir`, `Renamed`, `Cut` of the bytes before and after |
 | `fs.sane()` | `known.sane-X.ensures.sane : Sane fs.1 (length (bytes fs.0))` |
 | `e.to_file()` | `value : result ≡ start e.first e.size`, and `fresh`: `Tracks` of it on any bytes |
 
@@ -101,6 +124,8 @@ clause keeps. The lemmas for callers are under `Rattle.fatfs.specs.Lemmas`:
 | `Dirs.open-empty bs g d` | An empty path names the directory it starts from |
 | `Files.start-tracks bs g first size` | A file at its start can be read |
 | `Files.read-in-tree bs g e c pos n S h` | If `Sane g (length bs)` and `file_bytes bs g e ≡ Ok c`, then `read_file bs g e.first e.size pos n ≡ Ok (take (min3 n (e.size - pos) (g.cluster - pos % g.cluster)) (drop pos c))` |
+| `Steps.write-then-read` | After `write_all` and `save`, `file_bytes` of the file's entry is the old bytes with the new ones over or after them |
+| `Steps.removed-whole`, `created-others`, `made-dir-others`, `cut-others`, `renamed-others` | What each change leaves of every other cluster in use |
 
 [`example/proofs/Head.antt`](../../example/proofs/Head.antt) proves with `read-in-tree` that the first read of a file
 gives the start of its bytes in the tree. Copy it.

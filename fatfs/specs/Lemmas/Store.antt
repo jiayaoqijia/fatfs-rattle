@@ -1,0 +1,468 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What finding a place in a file and writing there do to the file and to all others.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Got, Sane, at
+from Rattle.fatfs.specs.Lemmas.Data use
+    Inside, bytes-append, bytes-length, bytes-put, bytes-same, data-then-table, put-other, put-outside, spot, spots-apart, table-then-data, take-patch
+from Rattle.fatfs.specs.Lemmas.Files use along-in, along-zero
+from Rattle.fatfs.specs.Lemmas.Grow use
+    Ended, Joined, along-index, along-next, along-stays, end-last, ended, free-breaks, joined
+from Rattle.fatfs.specs.Lemmas.Links use
+    Links, chain-links, count-append, count-cons, count-nil, count-self, count-skip, in-range, links-chain, links-grow, links-in,
+    links-once, links-one, links-stay, links-used
+from Rattle.fatfs.specs.Lemmas.Writes use
+    outside-trans, patch-after, patch-before, patch-length, patch-outside, same-take, same-take-after, sane-stays
+from Rattle.fatfs.specs.Read use File, Tracks, along, cluster_at
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, in_volume, raw, step, top
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.specs.Write use
+    Apart, Bytes, Held, Linked, NoneFree, Opened, Outside, Placed, Roomy, Spared, SparedAll, Taken, Written, WrittenAll, Wrote, patch, put, set_entry
+from Rattle.fatfs.types use Chain, Error, Event, Full, Io, Short
+from native.List use drop-drop, drop_left, take-add, take-take, take_left, ext_get_or, get_or, length-append, length-take_of_le, take-append_of_le
+from native.Nat use add-mul, div-add-mod', mod-lt, mul-le-mul_right
+from std.List use append-nil, append_assoc
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A file's clusters
+
+-- A file whose first cluster is one of the volume has a chain from it, link by link.
+pub held-links : (bs : List ℕ) (g : Geometry) (first : ℕ) (cs : List ℕ) → in_volume g first ≡ true → Held bs g first cs
+  → (t : List ℕ) × (cs ≡ first ∷ t) × Links bs g (first ∷ t)
+held-links bs g first cs i (inl h) = absurd (let r = in-range g first i in omega (r, h.0))
+held-links bs g first cs i (inr h) = (chain-links bs g first cs h).1
+
+pub held-facts : (bs : List ℕ) (g : Geometry) (first : ℕ) (cs : List ℕ) → Held bs g first cs
+  → Inside g cs × ((x : ℕ) → count x cs ≤ 1) × ((x : ℕ) → 0 < count x cs → raw bs g x ≢ 0)
+held-facts bs g first cs (inl h) =
+  rw h.1 ((λ x c. absurd (omega (count-nil x, c))), (λ x. omega (count-nil x)), λ x c. absurd (omega (count-nil x, c)))
+held-facts bs g first cs (inr h) =
+  let w = chain-links bs g first cs h in
+  rw w.1.1
+    ( (λ x c. links-in bs g first w.1.0 x w.0 w.1.2 c), (λ x. links-once bs g (first ∷ w.1.0) x w.1.2)
+    , λ x c. links-used bs g (first ∷ w.1.0) x w.1.2 c )
+
+pub zero-out : (g : Geometry) → in_volume g 0 ≡ false
+zero-out g = grind
+
+-- ---- Finding the place
+
+pub nil-right : (cs : List ℕ) → cs ++ [] ≡ cs
+nil-right cs = append-nil cs
+
+-- The cluster is one that the file has.
+pub placed-there : (bs : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k c : ℕ) → in_volume g f.first ≡ true
+  → along bs g f.first k ≡ Ok c → f2.first ≡ f.first → Placed bs g fl f k (Ok c) bs f2
+placed-there bs g fl f f2 k c i a e =
+  ( along-in bs g f.first k c i a
+  , λ cs h.
+      let w = held-links bs g f.first cs i h in
+      let x = along-index bs g f.first w.0 k c w.2 a in
+      ( []
+      , rw (e, append-nil cs) h
+      , rw (append-nil cs, w.1) x.0
+      , rw (append-nil cs, w.1) x.1
+      , (λ y q. absurd (omega (count-nil y, q)))
+      , λ y _ _. refl ) )
+
+pub along-errs : (bs : List ℕ) (g : Geometry) (n k : ℕ) → along bs g n k ≢ Err Full
+along-errs bs g n zero h = cc (along-zero bs g n, h)
+along-errs bs g n (suc k) h = go (λ m p. along-errs bs g m k p) (step bs g n) refl
+  where
+    look : (r : Result (Option ℕ) Error) → step bs g n ≡ r
+      → along bs g n (suc k) ≡ elim r [ Err x ↦ Err x | Ok o ↦ elim o [ none ↦ Err (Short n) | some y ↦ along bs g y k ] ]
+    look r e = unfold along in rw e refl
+    go : ((m : ℕ) → along bs g m k ≢ Err Full) → (r : Result (Option ℕ) Error) → step bs g n ≡ r → ⊥
+    go ih (Err x) e =
+      let q : x ≡ Full = cc (look (Err x) e, h) in
+      step-errs (e ∙ ap Err q)
+      where
+        step-errs : step bs g n ≡ Err Full → ⊥
+        step-errs p = grind (p)
+    go ih (Ok none) e = cc (look (Ok none) e, h)
+    go ih (Ok (some y)) e = ih y (sym (look (Ok (some y)) e) ∙ h)
+
+pub locate-errs : (bs : List ℕ) (g : Geometry) (n k : ℕ) → cluster_at bs g n k ≢ Err Full
+locate-errs bs g n k h = go (in_volume g n) h
+  where
+    go : (b : Bool) → cond (not b) (Err (Chain n)) (along bs g n k) ≡ Err Full → ⊥
+    go true p = along-errs bs g n k p
+    go false p = cc p
+
+pub step-errs : (bs : List ℕ) (g : Geometry) (n : ℕ) → step bs g n ≢ Err Full
+step-errs bs g n h = grind (h)
+
+pub located : (bs : List ℕ) (g : Geometry) (n k c : ℕ) → cluster_at bs g n k ≡ Ok c
+  → (in_volume g n ≡ true) × (along bs g n k ≡ Ok c)
+located bs g n k c h = go (in_volume g n) refl h
+  where
+    go : (b : Bool) → in_volume g n ≡ b → cond (not b) (Err (Chain n)) (along bs g n k) ≡ Ok c
+      → (in_volume g n ≡ true) × (along bs g n k ≡ Ok c)
+    go true q p = (q, p)
+    go false q p = absurd (cc p)
+
+pub one-self : (x m : ℕ) → x ≡ m → count x (m ∷ []) ≡ 1
+one-self x m q = rw q (omega (count-self m [], count-nil m))
+
+pub free-one : (m x : ℕ) → 0 < count x (m ∷ []) → x ≡ m
+free-one m x c = grind (count-cons x m [], count-nil x, c)
+
+pub member : (cs : List ℕ) (j n : ℕ) → j < length cs → get_or cs j 0 ≡ n → 0 < count n cs
+member [] j n l e = absurd (omega l)
+member (x ∷ xs) zero n l e = let q : x ≡ n = e in rw q (omega (count-self n xs))
+member (x ∷ xs) (suc j) n l e = omega (member xs j n (omega l) e, count-cons n x xs)
+
+-- The file had none, and its first one was free.
+pub placed-first : (bs new : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k m : ℕ) → Opened bs g → Roomy g
+  → f.first ≡ 0 → k ≡ 0 → f2.first ≡ m → Taken bs g fl (Ok m) new → Placed bs g fl f k (Ok m) new f2
+placed-first bs new g fl f f2 k m o r z kz e t =
+  let E = subst (λ y. Ended bs y g m) (sym t.2) (ended bs g m o.1 o.2 r t.0) in
+  ( t.0
+  , λ cs h.
+      let n : cs ≡ [] = elim h [
+          inl p ↦ p.1
+        | inr p ↦ absurd (let w = (chain-links bs g f.first cs p).0 in let q = in-range g f.first w in omega (q, z)) ] in
+      ( m ∷ []
+      , inr (rw (n, e) (links-chain new g m [] t.0 (links-one new g m E.1)))
+      , rw (n, kz) omega
+      , rw (n, kz) refl
+      , (λ x c. rw (free-one m x c) t.1)
+      , λ x j c. E.2 x j (λ q. absurd (omega (count-append x cs (m ∷ []), c, one-self x m q))) ) )
+
+-- The chain ended just before, and a free cluster is linked there.
+pub placed-joined : (bs new : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k p m : ℕ) → Opened bs g → Roomy g
+  → in_volume g f.first ≡ true → 1 ≤ k → along bs g f.first (k - 1) ≡ Ok p → step bs g p ≡ Ok none
+  → in_volume g m ≡ true → raw bs g m ≡ 0 → Joined bs new g p m → f2.first ≡ f.first
+  → Placed bs g fl f k (Ok m) new f2 × (along new g f.first k ≡ Ok m)
+placed-joined bs new g fl f f2 k p m o r i k1 a sp im zm J e =
+  let first : ℕ = f.first in
+  let ip : in_volume g p ≡ true = along-in bs g first (k - 1) p i a in
+  let fm : step bs g m ≡ Err (Chain m) = free-breaks bs g m zm in
+  let same : (x y : ℕ) → in_volume g x ≡ true → step bs g x ≡ Ok (some y) → raw new g x ≡ raw bs g x =
+    λ x y j q. J.2 x j (λ z. cc (sym q ∙ ap (step bs g) z ∙ fm)) (λ z. cc (sym q ∙ ap (step bs g) z ∙ sp)) in
+  let ks : suc (k - 1) ≡ k = omega k1 in
+  let al : along new g first k ≡ Ok m =
+    ap (along new g first) (sym ks) ∙ along-next new g first (k - 1) p m (along-stays bs new g first (k - 1) p i same a) J.0 in
+  ( ( im
+    , λ cs h.
+        let w = held-links bs g first cs i h in
+        let H = held-facts bs g first cs h in
+        let x = along-index bs g first w.0 (k - 1) p w.2 a in
+        let y = end-last bs g (first ∷ w.0) (k - 1) p w.2 x.0 x.1 sp in
+        let ce : cs ≡ y.0 ++ (p ∷ []) = w.1 ∙ y.1 in
+        let lc : length cs ≡ k = ap length ce ∙ omega (length-append y.0 (p ∷ []), y.2, k1) in
+        let ca : (z : ℕ) → count z cs ≡ count z y.0 + count z (p ∷ []) =
+          λ z. ap (count z) ce ∙ count-append z y.0 (p ∷ []) in
+        let keep : (z : ℕ) → 0 < count z y.0 → raw new g z ≡ raw bs g z =
+          λ z c.
+            J.2 z (H.0 z (omega (ca z, c)))
+              (λ q. H.2 z (omega (ca z, c)) (ap (raw bs g) q ∙ zm))
+              (λ q. absurd (omega (ca z, c, H.1 z, one-self z p q))) in
+        let gr : Links new g (y.0 ++ (p ∷ (m ∷ []))) = links-grow bs new g y.0 p m keep J.0 J.1 (subst (Links bs g) y.1 w.2) in
+        let sh : y.0 ++ (p ∷ (m ∷ [])) ≡ first ∷ (w.0 ++ (m ∷ [])) =
+          sym (append_assoc y.0 (p ∷ []) (m ∷ [])) ∙ ap (λ v. v ++ (m ∷ [])) (sym y.1) in
+        let ch : chain new g first ≡ Ok (first ∷ (w.0 ++ (m ∷ []))) =
+          links-chain new g first (w.0 ++ (m ∷ [])) i (subst (Links new g) sh gr) in
+        let cm : cs ++ (m ∷ []) ≡ first ∷ (w.0 ++ (m ∷ [])) = ap (λ v. v ++ (m ∷ [])) w.1 in
+        let la : length (cs ++ (m ∷ [])) ≡ k + 1 = omega (length-append cs (m ∷ []), lc) in
+        ( m ∷ []
+        , inr (ap (chain new g) e ∙ ch ∙ ap Ok (sym cm))
+        , omega la
+        , at-end cs k lc
+        , (λ z c. rw (free-one m z c) zm)
+        , λ z j c.
+            let c2 = count-append z cs (m ∷ []) in
+            J.2 z j (λ q. absurd (omega (c2, c, one-self z m q))) (λ q. absurd (omega (c2, c, ca z, one-self z p q))) ) )
+  , al )
+  where
+    at-end : (cs : List ℕ) (k : ℕ) → length cs ≡ k → get_or (cs ++ (m ∷ [])) k 0 ≡ m
+    at-end [] k l = rw (sym l) refl
+    at-end (x ∷ xs) zero l = absurd (omega l)
+    at-end (x ∷ xs) (suc k) l = at-end xs k (omega l)
+
+pub placed-link : (bs new : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k p m : ℕ) → Opened bs g → Roomy g
+  → in_volume g f.first ≡ true → 1 ≤ k → along bs g f.first (k - 1) ≡ Ok p → step bs g p ≡ Ok none
+  → Linked bs g fl p (Ok m) new → f2.first ≡ f.first
+  → Placed bs g fl f k (Ok m) new f2 × (along new g f.first k ≡ Ok m)
+placed-link bs new g fl f f2 k p m o r i k1 a sp L e =
+  let ip : in_volume g p ≡ true = along-in bs g f.first (k - 1) p i a in
+  let ne : p ≢ m = λ q. cc (sym sp ∙ ap (step bs g) q ∙ free-breaks bs g m L.1) in
+  let J = subst (λ y. Joined bs y g p m) (sym L.2) (joined bs g p m o.1 o.2 r ip L.0 ne) in
+  placed-joined bs new g fl f f2 k p m o r i k1 a sp L.0 L.1 J e
+
+-- An error that is not the device's: nothing has changed, and it is not that the volume is full.
+pub placed-err : (bs : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k : ℕ) (e : Error) → e ≢ Full
+  → Placed bs g fl f k (Err e) bs f2
+placed-err bs g fl f f2 k e n = (inl refl, λ q. absurd (n q))
+
+-- ---- Writing there
+
+pub held-stays : (bs new : List ℕ) (g : Geometry) (first : ℕ) (cs : List ℕ)
+  → ((x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw bs g x) → Held bs g first cs → Held new g first cs
+held-stays bs new g first cs k (inl h) = inl h
+held-stays bs new g first cs k (inr h) =
+  let w = chain-links bs g first cs h in
+  inr (rw w.1.1 (links-chain new g first w.1.0 w.0
+    (links-stay bs new g (first ∷ w.1.0) (λ x c. k x (links-in bs g first w.1.0 x w.0 w.1.2 c)) w.1.2)))
+
+-- A change within one cluster leaves the table as it was.
+pub data-table : (mid new : List ℕ) (g : Geometry) (c : ℕ) → Sane g (length mid) → Roomy g
+  → Outside (spot g c) (spot g c + g.cluster) mid new → (x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw mid g x
+data-table mid new g c s r p x i =
+  data-then-table mid new g (spot g c + g.cluster) x s r i
+    (p.0, λ j w. p.1 j (elim w [ inl a ↦ inl (omega a) | inr a ↦ inr a ]))
+
+-- A change within one cluster leaves the data of the others.
+pub data-others : (mid new : List ℕ) (g : Geometry) (c x : ℕ) → in_volume g c ≡ true → in_volume g x ≡ true → x ≢ c
+  → Outside (spot g c) (spot g c + g.cluster) mid new → cluster_bytes new g x ≡ cluster_bytes mid g x
+data-others mid new g c x i j n p =
+  let w = spots-apart g x c (in-range g x j).0 (in-range g c i).0 n in
+  elim w [
+    inl a ↦ same-take (spot g c) (spot g c + g.cluster) mid new (spot g x) g.cluster p a
+  | inr a ↦ after a ]
+  where
+    after : spot g c + g.cluster ≤ spot g x → cluster_bytes new g x ≡ cluster_bytes mid g x
+    after a =
+      same-take-after (spot g c) (spot g c + g.cluster) mid new (spot g x) g.cluster p a
+
+pub index-in : (k n cl pos size : ℕ) → 1 ≤ cl → k * cl ≤ pos → pos ≤ size → size ≤ n * cl → k ≤ n
+index-in k n cl pos size c a b d =
+  let w : (k ≤ n) ⊎ (n + 1 ≤ k) = omega in
+  elim w [
+    inl h ↦ h
+  | inr h ↦
+      let m : (n + 1) * cl ≤ k * cl = mul-le-mul_right cl h in
+      absurd (omega (m, add-mul n 1 cl, a, b, d, c)) ]
+
+pub written-ok : (old mid new : List ℕ) (g : Geometry) (fl : Bool) (f f1 f2 : File) (d part : List ℕ) (k c off n : ℕ)
+  → Sane g (length old) → Roomy g → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) old mid
+  → Placed old g fl f k (Ok c) mid f1 → k ≡ f.pos / g.cluster → off ≡ f.pos % g.cluster → part ≡ take n d
+  → n ≡ min (length d) (g.cluster - off) → new ≡ put mid g c off part → f2.first ≡ f1.first → f.pos ≤ f.size
+  → f2.pos ≡ f.pos + n → f2.size ≡ max f.size (f.pos + n) → Written old g fl f d (Ok n) new f2
+written-ok old mid new g fl f f1 f2 d part k c off n s r T P ek eo ep en ew e1 ps e2 e3 =
+  let cl : ℕ = g.cluster in
+  let sm : Sane g (length mid) = sane-stays old mid g _ _ s T in
+  let c512 : 512 ≤ cl = grind (s.0, s.2, s.4) in
+  let nb : (n ≤ length d) × (n ≤ cl - off) = grind (en) in
+  let ol : off < cl = rw eo (mod-lt f.pos (omega c512)) in
+  let lp : length part ≡ n = ap length ep ∙ length-take_of_le n d nb.0 in
+  let fit : off + length part ≤ cl = omega (lp, nb, ol) in
+  let pk : k * cl + off ≡ f.pos = rw (ek, eo) (div-add-mod' f.pos cl) in
+  let D : Outside (spot g c) (spot g c + cl) mid new =
+    subst (λ y. Outside (spot g c) (spot g c + cl) mid y) (sym ew) (put-outside mid part g c off sm P.0 fit) in
+  let tab : (x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw mid g x = data-table mid new g c sm r D in
+  ( en ∙ ap (λ o. min (length d) (cl - o)) eo, e2, e3
+  , λ cs h sz.
+      let p = P.1 cs h in
+      let more : List ℕ = p.0 in
+      let all : List ℕ = cs ++ more in
+      let H = held-facts mid g f1.first all p.1 in
+      let Ho = held-facts old g f.first cs h in
+      let lb = bytes-length mid g all sm H.0 in
+      let lo = bytes-length old g cs s Ho.0 in
+      let la : length all ≡ length cs + length more = length-append cs more in
+      let m1 : (k + 1) * cl ≤ length all * cl = mul-le-mul_right cl (omega p.2) in
+      let m2 : length cs * cl ≤ length all * cl = mul-le-mul_right cl (omega la) in
+      let end : f.pos + n ≤ length all * cl = omega (pk, m1, add-mul k 1 cl, fit, lp) in
+      let big : f.size ≤ length all * cl = omega (sz, m2) in
+      let B : bytes_of new g all ≡ patch (bytes_of mid g all) f.pos part =
+        ap (λ y. bytes_of y g all) ew ∙ bytes-put mid part g all k c off sm H.0 H.1 p.2 p.3 fit
+          ∙ ap (λ q. patch (bytes_of mid g all) q part) pk in
+      let O : take f.size (bytes_of mid g all) ≡ take f.size (bytes_of old g cs) =
+        ap (take f.size) (bytes-same old mid g all (λ x _. table-then-data old mid g x s T) ∙ bytes-append old g cs more)
+          ∙ take-append_of_le f.size (bytes_of old g cs) (bytes_of old g more) (omega (sz, lo)) in
+      let el : max f.size (f.pos + n) ≡ max f.size (f.pos + length part) = ap (λ q. max f.size (f.pos + q)) (sym lp) in
+      ( more
+      , held-stays mid new g f2.first all tab (rw e1 p.1)
+      , rw e3 (grind (end, big))
+      , ap (λ q. take q (bytes_of new g all)) (e3 ∙ el) ∙ ap (take (max f.size (f.pos + length part))) B
+          ∙ take-patch (bytes_of mid g all) part f.size f.pos ps (omega (big, lb)) (omega (end, lb, lp))
+          ∙ ap (λ v. patch v f.pos part) O ∙ ap (patch (take f.size (bytes_of old g cs)) f.pos) ep
+      , p.4
+      , λ x i z.
+          ( tab x i ∙ p.5 x i z
+          , data-others mid new g c x P.0 i (λ q. absurd (omega (member all k c p.2 p.3, z, ap (λ v. count v all) q))) D
+              ∙ table-then-data old mid g x s T ) ) )
+
+pub spared-table : (old new : List ℕ) (g : Geometry) (first : ℕ) → Sane g (length old)
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) old new → Spared old new g first
+spared-table old new g first s p =
+  (p.0, (λ i a b. p.1 i (inr (omega (a, s.20)))), λ cs h x i z u. table-then-data old new g x s p)
+
+pub spared-put : (old mid new : List ℕ) (g : Geometry) (fl : Bool) (f f1 : File) (k c : ℕ) → Sane g (length old)
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) old mid → Placed old g fl f k (Ok c) mid f1
+  → Outside (spot g c) (spot g c + g.cluster) mid new → Spared old new g f.first
+spared-put old mid new g fl f f1 k c s T P D =
+  ( D.0 ∙ T.0
+  , (λ i a b. D.1 i (inl (omega b)) ∙ T.1 i (inr (omega (a, s.20))))
+  , λ cs h x i z u.
+      let p = P.1 cs h in
+      let ne : x ≢ c = λ q.
+        let m : 0 < count x (cs ++ p.0) = rw q (member (cs ++ p.0) k c p.2 p.3) in
+        u (p.4 x (omega (m, count-append x cs p.0, z))) in
+      data-others mid new g c x P.0 i ne D ∙ table-then-data old mid g x s T )
+
+-- ---- As the code comes to it
+
+pub from-locate-err : (bs : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (n j k : ℕ) (e : Error)
+  → Got fl (Err e) (cluster_at bs g n j) → Placed bs g fl f k (Err e) bs f2
+from-locate-err bs g fl f f2 n j k e (inl q) =
+  placed-err bs g fl f f2 k e (λ z. locate-errs bs g n j (sym q ∙ ap Err z))
+from-locate-err bs g fl f f2 n j k e (inr q) = placed-err bs g fl f f2 k e (λ z. absurd (cc (q.1, z)))
+
+pub from-locate : (bs : List ℕ) (g : Geometry) (fl : Bool) (f f2 : File) (k : ℕ) (r : Result ℕ Error)
+  → Got fl r (cluster_at bs g f.first k) → f2.first ≡ f.first → Placed bs g fl f k r bs f2
+from-locate bs g fl f f2 k (Err e) h q = from-locate-err bs g fl f f2 f.first k k e h
+from-locate bs g fl f f2 k (Ok c) (inl h) q =
+  let w = located bs g f.first k c (sym h) in placed-there bs g fl f f2 k c w.0 w.1 q
+from-locate bs g fl f f2 k (Ok c) (inr h) q = absurd (cc h.1)
+
+pub got-ok : {A : Type 0} (fl : Bool) (a : A) (r : Result A Error) → Got fl (Ok a) r → r ≡ Ok a
+got-ok fl a r (inl h) = sym h
+got-ok fl a r (inr h) = absurd (cc h.1)
+
+pub tracks-first : (new : List ℕ) (g : Geometry) (f2 : File) (m : ℕ) → in_volume g m ≡ true → f2.first ≡ m → f2.at ≡ 0
+  → f2.cur ≡ m → Tracks new g f2
+tracks-first new g f2 m i a b c = inr (rw a i, rw (a, b, c) (along-zero new g m))
+
+pub tracks-at : (new : List ℕ) (g : Geometry) (f2 : File) (n k m : ℕ) → in_volume g n ≡ true → along new g n k ≡ Ok m
+  → f2.first ≡ n → f2.at ≡ k → f2.cur ≡ m → Tracks new g f2
+tracks-at new g f2 n k m i h a b c = inr (rw a i, rw (a, b, c) h)
+
+-- A change that leaves the table leaves the place that a file keeps.
+pub tracks-data : (mid new : List ℕ) (g : Geometry) (f1 f2 : File)
+  → ((x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw mid g x) → f2.first ≡ f1.first → f2.known ≡ f1.known → f2.at ≡ f1.at
+  → f2.cur ≡ f1.cur → Tracks mid g f1 → Tracks new g f2
+tracks-data mid new g f1 f2 h a b c d (inl t) = inl (b ∙ t)
+tracks-data mid new g f1 f2 h a b c d (inr t) =
+  inr (rw a t.0, rw (a, c, d) (along-stays mid new g f1.first f1.at f1.cur t.0 (λ x y i _. h x i) t.1))
+
+pub patch-nothing : (bs d : List ℕ) (off : ℕ) → off ≤ length bs → patch bs off (take 0 d) ≡ bs
+patch-nothing bs d off h =
+  ext_get_or 0 (patch bs off []) bs (patch-length bs [] off (omega h))
+    (λ i l. let c : (i < off) ⊎ (off ≤ i) = omega in
+      elim c [ inl a ↦ patch-before bs [] off i h a | inr a ↦ patch-after bs [] off i h (omega a) ])
+
+pub written-none : (bs : List ℕ) (g : Geometry) (fl : Bool) (f : File) (d : List ℕ) → Sane g (length bs)
+  → 0 ≡ min (length d) (g.cluster - f.pos % g.cluster) → f.pos ≤ f.size → Written bs g fl f d (Ok 0) bs f
+written-none bs g fl f d s h p =
+  ( h, omega, grind (p)
+  , λ cs k z.
+      let H = held-facts bs g f.first cs k in
+      let l : length (take f.size (bytes_of bs g cs)) ≡ f.size =
+        length-take_of_le f.size (bytes_of bs g cs) (omega (z, bytes-length bs g cs s H.0)) in
+      ( []
+      , rw (append-nil cs) k
+      , rw (append-nil cs) z
+      , rw (append-nil cs) (sym (patch-nothing (take f.size (bytes_of bs g cs)) d f.pos (omega (l, p))))
+      , (λ x c. absurd (omega (count-nil x, c)))
+      , λ x _ _. (refl, refl) ) )
+
+pub wrote-outside : (old new : List ℕ) (l l2 : List Event) (fl : Bool) (o : ℕ) (d : List ℕ) (r : Result ⊤ Error)
+  → o + length d ≤ length old → Wrote old l fl o d r new l2 → Outside o (o + length d) old new
+wrote-outside old new l l2 fl o d (Ok u) h w = subst (λ y. Outside o (o + length d) old y) (sym w.0) (patch-outside old d o h)
+wrote-outside old new l l2 fl o d (Err e) h w = w.2
+
+-- ---- One write after another
+
+pub written-start : (bs : List ℕ) (g : Geometry) (f : File) (d : List ℕ) → Sane g (length bs) → f.pos ≤ f.size
+  → WrittenAll bs g f (take 0 d) bs f
+written-start bs g f d s p =
+  ( omega, grind (p)
+  , λ cs k z.
+      let H = held-facts bs g f.first cs k in
+      let l : length (take f.size (bytes_of bs g cs)) ≡ f.size =
+        length-take_of_le f.size (bytes_of bs g cs) (omega (z, bytes-length bs g cs s H.0)) in
+      ( []
+      , rw (append-nil cs) k
+      , rw (append-nil cs) z
+      , rw (append-nil cs) (sym (patch-nothing (take f.size (bytes_of bs g cs)) d f.pos (omega (l, p))))
+      , (λ x c. absurd (omega (count-nil x, c)))
+      , λ x _ _. (refl, refl) ) )
+
+-- A patch and then one right after it: one patch of both.
+pub patch-then : (c a b : List ℕ) (off : ℕ) → off ≤ length c
+  → patch (patch c off a) (off + length a) b ≡ patch c off (a ++ b)
+patch-then c a b off h =
+  let P : List ℕ = patch c off a in
+  let lt : length (take off c) ≡ off = length-take_of_le off c h in
+  let la : length (a ++ b) ≡ length a + length b = length-append a b in
+  let lx : length (take off c ++ a) ≡ off + length a = length-append (take off c) a ∙ omega lt in
+  let ap1 : P ≡ (take off c ++ a) ++ drop (off + length a) c = sym (append_assoc (take off c) a (drop (off + length a) c)) in
+  let t : take (off + length a) P ≡ take off c ++ a =
+    ap (take (off + length a)) ap1
+      ∙ ap (λ k. take k ((take off c ++ a) ++ drop (off + length a) c)) (sym lx)
+      ∙ take_left (take off c ++ a) (drop (off + length a) c) in
+  let d1 : drop (off + length a) P ≡ drop (off + length a) c =
+    ap (drop (off + length a)) ap1
+      ∙ ap (λ k. drop k ((take off c ++ a) ++ drop (off + length a) c)) (sym lx)
+      ∙ drop_left (take off c ++ a) (drop (off + length a) c) in
+  let d2 : drop (off + length a + length b) P ≡ drop (off + length (a ++ b)) c =
+    sym (drop-drop (length b) (off + length a) P) ∙ ap (drop (length b)) d1 ∙ drop-drop (length b) (off + length a) c
+      ∙ ap (λ k. drop k c) (omega la) in
+  rw (t, d2) (append_assoc (take off c) a (b ++ drop (off + length (a ++ b)) c)
+    ∙ ap (λ v. take off c ++ v) (sym (append_assoc a b (drop (off + length (a ++ b)) c))))
+
+pub written-next : (old mid new : List ℕ) (g : Geometry) (fl : Bool) (f f1 f2 : File) (d p : List ℕ) (i m n : ℕ)
+  → Sane g (length old) → f.pos ≤ f.size → WrittenAll old g f (take i d) mid f1 → p ≡ take m (drop i d) → n ≤ m
+  → i + m ≤ length d → Written mid g fl f1 p (Ok n) new f2 → WrittenAll old g f (take (i + n) d) new f2
+written-next old mid new g fl f f1 f2 d p i m n s ps A ep nm im W =
+  let li : length (take i d) ≡ i = length-take_of_le i d (omega im) in
+  let ln : length (take (i + n) d) ≡ i + n = length-take_of_le (i + n) d (omega (im, nm)) in
+  let en : take n p ≡ take n (drop i d) = ap (take n) ep ∙ take-take n m (drop i d) ∙ ap (λ k. take k (drop i d)) (min-is n m nm) in
+  let ed : take i d ++ take n p ≡ take (i + n) d = ap (λ v. take i d ++ v) en ∙ sym (take-add i n d) in
+  ( omega (W.1, A.0, li, ln), grind (W.2, A.0, A.1, li, ln)
+  , λ cs h z.
+      let a = A.2 cs h z in
+      let w = W.3 (cs ++ a.0) a.1 a.2 in
+      let asc : (cs ++ a.0) ++ w.0 ≡ cs ++ (a.0 ++ w.0) = append_assoc cs a.0 w.0 in
+      let H = held-facts old g f.first cs h in
+      let H1 = held-facts mid g f1.first (cs ++ a.0) a.1 in
+      let c : List ℕ = take f.size (bytes_of old g cs) in
+      let lc : length c ≡ f.size = length-take_of_le f.size (bytes_of old g cs) (omega (z, bytes-length old g cs s H.0)) in
+      let I2 : Inside g ((cs ++ a.0) ++ w.0) = (held-facts new g f2.first ((cs ++ a.0) ++ w.0) w.1).0 in
+      ( a.0 ++ w.0
+      , subst (Held new g f2.first) asc w.1
+      , subst (λ v. f2.size ≤ length v * g.cluster) asc w.2
+      , subst (λ v. take f2.size (bytes_of new g v) ≡ patch c f.pos (take (i + n) d)) asc
+          (w.3 ∙ rw (a.3, A.0) (patch-then c (take i d) (take n p) f.pos (omega (lc, ps))) ∙ ap (patch c f.pos) ed)
+      , (λ x k.
+          let v : (0 < count x a.0) ⊎ (0 < count x w.0) = omega (count-append x a.0 w.0, k) in
+          elim v [
+            inl q ↦ a.4 x q
+          | inr q ↦
+              let u : (count x (cs ++ a.0) ≡ 0) ⊎ (0 < count x (cs ++ a.0)) = omega in
+              elim u [
+                inl y ↦ sym (a.5 x (I2 x (omega (count-append x (cs ++ a.0) w.0, q))) y).0 ∙ w.4 x q
+              | inr y ↦ absurd (H1.2 x y (w.4 x q)) ] ])
+      , λ x j k.
+          let k2 : count x ((cs ++ a.0) ++ w.0) ≡ 0 = ap (count x) asc ∙ k in
+          let k1 : count x (cs ++ a.0) ≡ 0 = omega (count-append x (cs ++ a.0) w.0, k2) in
+          let y = w.5 x j k2 in
+          let q = a.5 x j k1 in
+          (y.0 ∙ q.0, y.1 ∙ q.1) ) )
+  where
+    min-is : (n m : ℕ) → n ≤ m → min n m ≡ n
+    min-is n m h = grind (h)
+
+pub spared-start : (bs : List ℕ) (g : Geometry) (f : File) → SparedAll bs bs g f
+spared-start bs g f = (refl, (λ i a b. refl), λ cs h z x i n u. refl)
+
+-- One more write, which may have failed, spares what all of them spare.
+pub spared-next : (old mid new : List ℕ) (g : Geometry) (f f1 : File) (d : List ℕ) → SparedAll old mid g f
+  → WrittenAll old g f d mid f1 → Spared mid new g f1.first → SparedAll old new g f
+spared-next old mid new g f f1 d S W P =
+  ( P.0 ∙ S.0, (λ i a b. P.1 i a b ∙ S.1 i a b)
+  , λ cs h z x i n u.
+      let w = W.2 cs h z in
+      let v : (count x w.0 ≡ 0) ⊎ (0 < count x w.0) = omega in
+      let out : count x (cs ++ w.0) ≡ 0 =
+        elim v [ inl q ↦ omega (count-append x cs w.0, n, q) | inr q ↦ absurd (u (w.4 x q)) ] in
+      let k = w.5 x i out in
+      P.2 (cs ++ w.0) w.1 x i out (λ q. u (sym k.0 ∙ q)) ∙ S.2 cs h z x i n u )

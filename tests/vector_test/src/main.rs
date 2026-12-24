@@ -145,6 +145,14 @@ fn why(e: &Error) -> String {
         Error::NotFound => "not found".to_string(),
         Error::IsDir => "is a directory".to_string(),
         Error::NotDir => "not a directory".to_string(),
+        Error::Full => "full".to_string(),
+        Error::RootFull => "root directory full".to_string(),
+        Error::Name => "name".to_string(),
+        Error::Exists => "exists".to_string(),
+        Error::NotEmpty => "not empty".to_string(),
+        Error::IntoItself => "into itself".to_string(),
+        Error::TooBig => "too big".to_string(),
+        Error::SmallTable => "small table".to_string(),
     }
 }
 

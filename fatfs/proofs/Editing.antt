@@ -1,0 +1,213 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod Editing ⦃this_target : ThisTarget⦄ where
+
+-- The plans for a directory: what the comparison of the entries before and after says.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.fatfs.crate.needs use
+    edit-one_more-returns-goal, edit-grown-loop-out-preserved-goal, edit-plan_add-returns-goal, edit-plan_size-returns-goal,
+    edit-push_many-loop-i-preserved-goal
+from Rattle.fatfs.specs.Edit use Added, Planned, PlannedSize, Resized
+from Rattle.fatfs.specs.Entries use Entry, entries
+from Rattle.fatfs.specs.Read use brief, find, utf8_name
+from Rattle.fatfs.types use Error, NotFound
+from native.List use get_elem?, lengths, replicate, take-append-drop, take_of_length-le
+from native.Nat use add-mul
+from std.List use append_assoc, append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub okay : {A : Type 0} → A → Result A Error
+okay x = Ok x
+
+-- What holds of the value of one `Ok` holds of the other's.
+pub on-ok : {A : Type 0} {x y : A} → okay x ≡ Ok y → (P : A → Type 0) → P x → P y
+on-ok q P h = subst P (cc q) h
+
+-- A list around one of its elements.
+pub around : {A : Type 0} (b : List A) (k : ℕ) (e : A) → get_elem? b k ≡ Some e → b ≡ take k b ++ (e ∷ drop (k + 1) b)
+around b k e h = sym (take-append-drop k b) ∙ ap (λ v. take k b ++ v) (drop_next b k h)
+
+pub one-more-of : {A : Type 0} (a b : List A) (k : ℕ) (e : A) → k ≤ length a → length b ≡ length a + 1
+  → take k (drop 0 b) ≡ take k (drop 0 a) → take (length a - k) (drop (k + 1) b) ≡ take (length a - k) (drop k a)
+  → get_elem? b k ≡ Some e → b ≡ take k a ++ (e ∷ drop k a)
+one-more-of a b k e h l p q g =
+  let lb : length (drop (k + 1) b) ≤ length a - k = grind (lengths, l, h) in
+  let la : length (drop k a) ≤ length a - k = grind (lengths, h) in
+  let r : drop (k + 1) b ≡ drop k a =
+    sym (take_of_length-le (drop (k + 1) b) lb) ∙ q ∙ take_of_length-le (drop k a) la in
+  around b k e g ∙ rw (p, r) refl
+
+pub edit-one_more-returns {𝓁} : edit-one_more-returns-goal {𝓁}
+edit-one_more-returns known h =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let k : ℕ = known.args.k in
+  let l : length b ≡ length a + 1 =
+    omega (known.if-len-len.is, known.if-len-eq0.is, known.len-else-k-len.ensures.value, known.len-else-len-eq0.ensures.value, known.len-else-len-eq0-2.ensures.value) in
+  let kl : k ≤ length a = omega (known.if-k-len.is, known.len.ensures.value) in
+  let q = known.same_run-2.ensures.value h in
+  ( kl, l
+  , λ e g. one-more-of a b k e kl l (known.same_run.ensures.value known.if-not-same_run.is)
+      (subst (λ n. take (n - k) (drop (k + 1) b) ≡ take (n - k) (drop k a)) known.len-2.ensures.value q) g )
+
+pub rep-more {ℓ} : {A : Type ℓ} (n m : ℕ) (c : A) → replicate n c ++ replicate m c ≡ replicate (n + m) c
+unfolding replicate
+rep-more zero m c = let e : m ≡ 0 + m = omega in ap (λ v. replicate v c) e
+rep-more (suc n) m c = let e : suc (n + m) ≡ suc n + m = omega in ap (λ t. c ∷ t) (rep-more n m c) ∙ ap (λ v. replicate v c) e
+
+pub edit-push_many-loop-i-preserved {𝓁} : edit-push_many-loop-i-preserved-goal {𝓁}
+edit-push_many-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let c : ℕ = known.args.c in
+  let i : ℕ = known.loop-i.i in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let one : replicate 1 c ≡ c ∷ [] = unfold replicate in refl in
+  let e : known.borrow-push.new ≡ known.args.out.old ++ replicate known.i.result c =
+    known.push.ensures.value ∙ ap (λ v. v ++ (c ∷ [])) I.2 ∙ append_assoc known.args.out.old (replicate i c) (c ∷ [])
+      ∙ ap (λ v. known.args.out.old ++ (replicate i c ++ v)) (sym one) ∙ ap (λ v. known.args.out.old ++ v) (rep-more i 1 c)
+      ∙ ap (λ v. known.args.out.old ++ replicate v c) (sym ei) in
+  (omega (known.loop-i-test.is, ei), ap length known.push.ensures.value ∙ (grind (lengths, I.1, ei)), e)
+
+pub edit-grown-loop-out-preserved {𝓁} : edit-grown-loop-out-preserved-goal {𝓁}
+edit-grown-loop-out-preserved known =
+  let n : ℕ = known.loop-out.n in
+  let cl : ℕ = known.args.cl in
+  let e : n * cl + cl ≡ known.n.result * cl = omega (add-mul n 1 cl, ap (λ v. v * cl) known.n.is) in
+  ( known.push_many.ensures.unnamed-2 ∙ ap (λ v. v ++ replicate cl 0) known.loop-out.invariant.0
+    ∙ append_assoc known.args.b.now (replicate (n * cl) 0) (replicate cl 0)
+    ∙ ap (λ v. known.args.b.now ++ v) (rep-more (n * cl) cl 0) ∙ ap (λ v. known.args.b.now ++ replicate v 0) e
+  , inr (short n cl known.args.b.now known.loop-out.out known.args.need known.loop-out.invariant.0
+      (omega (known.loop-out-test.is, known.len.ensures.value))) )
+  where
+    short : (n cl : ℕ) (b out : List ℕ) (need : ℕ) → out ≡ b ++ replicate (n * cl) 0 → length out < need → length b < need
+    short n cl b out need e h = grind (lengths, ap length e, h)
+
+-- A lookup that finds nothing says so.
+pub find-errs : (es : List Entry) (p : List ℕ) (e : Error) → find es p ≡ Err e → e ≡ NotFound
+unfolding find
+find-errs [] p e h = cc (sym h)
+find-errs (x ∷ xs) p e h = grind (h, find-errs xs p e)
+
+pub not-found : (es : List Entry) (p : List ℕ) (r : Result (ℕ × ℕ × ℕ) Error) → r ≡ brief (find es p)
+  → elim r [ Ok _ ↦ true | Err _ ↦ false ] ≡ false → find es p ≡ Err NotFound
+not-found es p r h k = go (find es p) refl
+  where
+    go : (q : Result Entry Error) → find es p ≡ q → find es p ≡ Err NotFound
+    go (Err e) q = q ∙ ap Err (find-errs es p e q)
+    go (Ok e) q =
+      let t : r ≡ brief (Ok e) = h ∙ ap brief q in
+      absurd (cc (sym k ∙ ap (λ v. elim v [ Ok _ ↦ true | Err _ ↦ false ]) t))
+
+pub edit-plan_add-returns {𝓁} : edit-plan_add-returns-goal {𝓁}
+edit-plan_add-returns known p q =
+  let b : List ℕ = known.args.b.now in
+  let hi : Bool = known.args.hi32 in
+  let es : List Entry = entries b hi in
+  let k : ℕ = known.index_of_slot-k.result in
+  let ea : known.entries-es.result ≡ es = known.entries-es.ensures.value in
+  let nf : find es known.args.name.now ≡ Err NotFound =
+    not-found es known.args.name.now known.find.result
+      (known.find.ensures.value ∙ ap (λ v. brief (find v known.args.name.now)) (known.deref.ensures.value ∙ ea))
+      (sym known.is_ok.ensures.value ∙ known.if-is_ok.is) in
+  let M = known.one_more.ensures.value known.if-not-one_more.is in
+  let d9 : known.deref-9.result.now ≡ es = known.deref-9.ensures.value ∙ ea in
+  let e2 : known.deref-10.result.now ≡ entries known.with_slots-after.result hi =
+    known.deref-10.ensures.value ∙ known.entries-es2.ensures.value ∙ ap (λ v. entries v hi) known.deref-7.ensures.value in
+  let e : Entry = known.element-value.value in
+  let ge : get_elem? known.deref-10.result.now k ≡ Some e =
+    ap (λ v. get_elem? v k) (known.deref-10.ensures.value ∙ sym known.deref-e.ensures.value) ∙ known.element-value.is in
+  let nm : utf8_name e ≡ known.args.name.now =
+    sym known.name.ensures.value ∙ sym known.deref-11.ensures.value ∙ known.same_u8.ensures.value known.if-same_u8.is in
+  let fe = known.fields_of-e.is in
+  let ad : Added es (entries known.with_slots-after.result hi) k known.args.name.now known.args.attrs known.args.first known.args.size =
+    ( e
+    , sym e2 ∙ M.2 e ge ∙ ap (λ v. take k v ++ (e ∷ drop k v)) d9
+    , omega (M.0, ap length d9), nm
+    , ap (λ v. v.attrs) fe ∙ known.if-attrs-attrs.is
+    , ap (λ v. v.first) fe ∙ known.if-first-first.is
+    , ap (λ v. v.size) fe ∙ known.if-size-size.is ) in
+  let gf : List ℕ = known.grown-full.result.0 in
+  let g0 = known.grown-full.ensures.value in
+  let lf : length gf ≡ length b + known.grown-full.result.1 * known.args.cl = ap length g0 ∙ grind (lengths) in
+  let need : known.need.result ≡ 32 * known.room_for-i.result.0 + length known.slots-s.result = omega (known.need.is, known.len-2.ensures.value) in
+  let S : List ℕ = known.after-if-end.s in
+  let ls : 32 * known.room_for-i.result.0 + length S ≤ length gf =
+    elim known.after-if-end.branch [
+      inl way ↦ omega (ap length way.s-is, way.push_many.ensures.value, way.if-len-ge32.is, known.grown-full.ensures.enough, need
+                      , way.len-then-end.ensures.value)
+    | inr way ↦ omega (ap length way.s-is, known.grown-full.ensures.enough, need) ] in
+  let P : Planned b hi known.args.name.now known.args.attrs known.args.first known.args.size known.room_for-i.result.0 S
+      (known.grown-full.result.1 * known.args.cl) known.with_slots-after.result k =
+    ( omega (ls, lf)
+    , known.with_slots-after.ensures.value ∙ rw (known.deref-5.ensures.value, known.deref-6.ensures.value, g0) refl
+    , nf, ad ) in
+  let G : known.args.can_grow ≡ false → known.grown-full.result.1 ≡ 0 =
+    λ c. elim known.not-then-not-can_grow.branch [
+        inl way ↦ absurd (cc (sym way.if-not-can_grow.is ∙ c))
+      | inr way ↦ known.grown-full.ensures.none (omega (way.if-len-need.is, way.len-then-not-can_grow.ensures.value)) ] in
+  on-ok q (λ v. Planned b hi known.args.name.now known.args.attrs known.args.first known.args.size v.i v.s (v.grow * known.args.cl) v.after v.k
+      × (known.args.can_grow ≡ false → v.grow ≡ 0)) (P, G)
+
+pub resized-of : (a b : List Entry) (k first size : ℕ) (e e2 : Entry) → k < length a → length b ≡ length a
+  → take k (drop 0 b) ≡ take k (drop 0 a) → take (length a - k - 1) (drop (k + 1) b) ≡ take (length a - k - 1) (drop (k + 1) a)
+  → get_elem? b k ≡ Some e2 → get_elem? a k ≡ Some e → e2 ≡ record e { first = e2.first; size = e2.size } → e2.first ≡ first
+  → e2.size ≡ size → Resized a b k first size
+resized-of a b k first size e e2 h l p q g2 g al f1 s1 =
+  let lb : length (drop (k + 1) b) ≤ length a - k - 1 = grind (lengths, l, h) in
+  let la : length (drop (k + 1) a) ≤ length a - k - 1 = grind (lengths, h) in
+  let r : drop (k + 1) b ≡ drop (k + 1) a =
+    sym (take_of_length-le (drop (k + 1) b) lb) ∙ q ∙ take_of_length-le (drop (k + 1) a) la in
+  let ee : e2 ≡ record e { first = first; size = size } = al ∙ rw (f1, s1) refl in
+  (e, around a k e g, around b k e2 g2 ∙ rw (p, r, ee) refl)
+
+pub edit-plan_size-returns {𝓁} : edit-plan_size-returns-goal {𝓁}
+edit-plan_size-returns known p q =
+  let b : List ℕ = known.args.b.now in
+  let hi : Bool = known.args.hi32 in
+  let es : List Entry = entries b hi in
+  let k : ℕ = known.index_of_slot-k.result in
+  let ea : known.entries-es.result ≡ es = known.entries-es.ensures.value in
+  let W : List ℕ = known.with_slots-after.result in
+  let eb : known.entries-es2.result ≡ entries W hi =
+    known.entries-es2.ensures.value ∙ ap (λ v. entries v hi) known.deref-3.ensures.value in
+  let l : length (entries W hi) ≡ length es =
+    omega (known.if-len-len-2.is, known.len-4.ensures.value, known.len-5.ensures.value, ap length ea, ap length eb) in
+  let r1 : take k (drop 0 (entries W hi)) ≡ take k (drop 0 es) =
+    rw (sym eb, sym ea, sym known.deref-4.ensures.value, sym known.deref-5.ensures.value) (known.same_run.ensures.value known.if-not-same_run.is) in
+  let r2a = known.same_run-else-not-same_run.ensures.value known.if-not-same_run-else-not-same_run.is in
+  let ln : known.len-else-not-same_run.result ≡ length es = known.len-else-not-same_run.ensures.value ∙ ap length ea in
+  let r2 : take (length es - k - 1) (drop (k + 1) (entries W hi)) ≡ take (length es - k - 1) (drop (k + 1) es) =
+    rw (sym ln, sym eb, sym ea, sym known.deref-else-not-same_run.ensures.value, sym known.deref-else-not-same_run-2.ensures.value) r2a in
+  let e : Entry = known.element-value-9.value in
+  let e2 : Entry = known.element-value-8.value in
+  let g2 : get_elem? (entries W hi) k ≡ Some e2 = ap (λ v. get_elem? v k) (sym eb ∙ sym known.deref-e.ensures.value) ∙ known.element-value-8.is in
+  let g1 : get_elem? es k ≡ Some e = ap (λ v. get_elem? v k) (sym ea ∙ sym known.deref-6.ensures.value) ∙ known.element-value-9.is in
+  let kl : k < length es = has-one es k e g1 in
+  let R = resized-of es (entries W hi) k known.args.first known.args.size e e2 kl l r1 r2 g2 g1
+    (known.alike.ensures.value known.if-alike.is)
+    (ap (λ v. v.first) known.fields_of-e.is ∙ known.if-first-first.is) (ap (λ v. v.size) known.fields_of-e.is ∙ known.if-size-size.is) in
+  let at0 : e.at_index ≡ known.args.at =
+    let same_e : known.element-value.value ≡ e =
+      cc (sym known.element-value.is ∙ ap (λ v. get_elem? v k) (known.deref-else-k-len.ensures.value ∙ sym known.deref-6.ensures.value) ∙ known.element-value-9.is) in
+    ap (λ v. v.at_index) (sym same_e ∙ known.fields_of-value.is) ∙ known.if-at_index-at.is in
+  let S : List ℕ = known.borrow-deref_mut-7.new in
+  let ls : 32 * known.i.result + length S ≤ length b =
+    omega (known.if-len-len.is, known.len-2.ensures.value, known.len-3.ensures.value, known.i.is, known.if-at-len.is, known.len-else-at_index-at.ensures.value) in
+  on-ok q (λ v. PlannedSize b hi v.k known.args.first known.args.size v.i v.s v.after × (v.grow ≡ 0)
+      × ((e3 : Entry) → get_elem? es v.k ≡ Some e3 → e3.at_index ≡ known.args.at))
+    ( (ls, known.with_slots-after.ensures.value ∙ rw known.deref-2.ensures.value refl, R)
+    , refl, λ e3 g3. ap (λ v. v.at_index) (some-inj e3 e (sym g3 ∙ g1)) ∙ at0 )
+  where
+    some-inj : (x y : Entry) → Some x ≡ Some y → x ≡ y
+    some-inj x y h = cc h
+    has-one : (es : List Entry) (k : ℕ) (e : Entry) → get_elem? es k ≡ Some e → k < length es
+    has-one [] k e h = absurd (cc h)
+    has-one (x ∷ xs) zero e h = omega
+    has-one (x ∷ xs) (suc k) e h = omega (has-one xs k e h)

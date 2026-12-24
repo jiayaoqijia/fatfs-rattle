@@ -1,0 +1,194 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Changes of a directory's bytes, and of whole chains of clusters.
+
+use crate::table::{chain, top};
+use crate::write::{opened, put, roomy, set_entry, take_free};
+use crate::{Device, Error, FileSystem};
+
+ghost { from native.List use drop, replicate, take };
+
+/// The `n` bytes of `d` from `i` on.
+#[total]
+pub fn part(d: &[u8], i: usize, n: usize) -> Vec<u8>
+    requires { i + n ≤ length d.now }
+    ensures { result ≡ take n (drop i d.now) }
+{
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < n {
+        out.push(d[i + j]);
+        j += 1;
+    }
+    out
+}
+
+/// Writes `s` at `off` in the bytes of the clusters `cs`, one after another.
+#[total]
+fn chain_put<D: Device>(fs: &mut FileSystem<D>, cs: &[u32], off: u64, s: &[u8]) -> Result<(), Error>
+    requires { specs.Sound fs.old.1 cs.now × (off + length s.now ≤ length cs.now * fs.old.1.cluster) }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u
+          → specs.bytes_of (D-Device.bytes fs.new.0) fs.old.1 cs.now
+            ≡ specs.patch (specs.bytes_of (D-Device.bytes fs.old.0) fs.old.1 cs.now) off s.now
+    }
+    ensures failed { (e : _) → result ≡ Err e → D-Device.faulty fs.old.0 ≡ true × (e ≡ types.Io) }
+    ensures only { specs.OnlyIn (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 cs.now }
+{
+    opened(&*fs);
+    let cl = fs.g.cluster;
+    let mut i = 0;
+    while i < s.len() {
+        let at = off + i as u64;
+        let k = (at / cl) as usize;
+        let o = at % cl;
+        let left = (s.len() - i) as u64;
+        let n = if left < cl - o { left } else { cl - o };
+        let p = part(s, i, n as usize);
+        match put(fs, cs[k] as u64, o, &p) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        i += n as usize;
+    }
+    Ok(())
+}
+
+/// Writes `s` at `off` in the root directory's region of FAT12 and FAT16.
+#[total]
+fn root_put<D: Device>(fs: &mut FileSystem<D>, off: u64, s: &[u8]) -> Result<(), Error>
+    requires { off + length s.now ≤ fs.old.1.root_bytes }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u → D-Device.bytes fs.new.0 ≡ specs.patch (D-Device.bytes fs.old.0) (fs.old.1.root_at + off) s.now
+    }
+    ensures failed { (e : _) → result ≡ Err e → D-Device.faulty fs.old.0 ≡ true × (e ≡ types.Io) }
+    ensures frame {
+        specs.Outside fs.old.1.root_at (fs.old.1.root_at + fs.old.1.root_bytes) (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    opened(&*fs);
+    let o = fs.g.root_at + off;
+    let r = fs.dev.write_at(o, s);
+    fs.dev.size();
+    r
+}
+
+/// Whether the directory at `d` is the root in a region of its own.
+#[total]
+pub fn in_region<D: Device>(fs: &FileSystem<D>, d: u64) -> bool
+    ensures { result ≡ specs.in_region fs.now.1 d }
+{
+    d == 0 && fs.g.kind != 32
+}
+
+/// The first cluster of a directory that has a chain.
+#[total]
+fn dir_first<D: Device>(fs: &FileSystem<D>, d: u64) -> u64
+    ensures { result ≡ specs.dir_first fs.now.1 d }
+{
+    if d == 0 { fs.g.root_cluster } else { d }
+}
+
+/// Writes `s` at `off` in the bytes of the directory at `d`.
+#[total]
+pub fn dir_put<D: Device>(fs: &mut FileSystem<D>, d: u64, off: u64, s: &[u8]) -> Result<(), Error>
+    requires { (b : List ℕ) × (specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b) × (off + length s.now ≤ length b) }
+    requires room { specs.Roomy fs.old.1 }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) (b : List ℕ) → result ≡ Ok u → specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b
+          → specs.dir_at (D-Device.bytes fs.new.0) fs.old.1 d ≡ Ok (specs.patch b off s.now)
+    }
+    ensures failed { (e : _) → result ≡ Err e → D-Device.faulty fs.old.0 ≡ true × (e ≡ types.Io) }
+    ensures only { specs.DirOnly (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+{
+    opened(&*fs);
+    if in_region(&*fs, d) {
+        return root_put(fs, off, s);
+    }
+    let cs = match chain(&*fs, dir_first(&*fs, d)) {
+        Ok(cs) => cs,
+        Err(e) => return Err(e),
+    };
+    chain_put(fs, &cs, off, s)
+}
+
+/// `n` zero bytes.
+#[total]
+pub fn zeros(n: usize) -> Vec<u8>
+    ensures { result ≡ replicate n 0 }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+/// Gives the directory at `d` one more cluster, of zeros. The zeros are written before the cluster is linked.
+#[total]
+pub fn grow_dir<D: Device>(fs: &mut FileSystem<D>, d: u64) -> Result<(), Error>
+    requires { (b : List ℕ) × (specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b) }
+    requires room { specs.Roomy fs.old.1 }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done { (u : _) → result ≡ Ok u → specs.DirGrown (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+    ensures failed {
+        (e : _) → result ≡ Err e
+          → (D-Device.bytes fs.new.0 ≡ D-Device.bytes fs.old.0) ⊎ (D-Device.faulty fs.old.0 ≡ true)
+    }
+    ensures spared { specs.DirSpared (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+{
+    opened(&*fs);
+    if in_region(&*fs, d) {
+        return Err(Error::RootFull);
+    }
+    let cs = match chain(&*fs, dir_first(&*fs, d)) {
+        Ok(cs) => cs,
+        Err(e) => return Err(e),
+    };
+    let last = cs[cs.len() - 1] as u64;
+    let m = match take_free(fs) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    opened(&*fs);
+    let z = zeros(fs.g.cluster as usize);
+    match put(fs, m, 0, &z) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    opened(&*fs);
+    set_entry(fs, last, m)
+}
+
+/// Frees the clusters of the list from index `from` on.
+#[total]
+pub fn free_list<D: Device>(fs: &mut FileSystem<D>, cs: &[u32], from: usize) -> Result<(), Error>
+    requires { (x : ℕ) → 0 < specs.count x cs.now → specs.in_volume fs.old.1 x ≡ true }
+    requires room { specs.Roomy fs.old.1 × (from ≤ length cs.now) }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u → specs.Freed (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 (drop from cs.now)
+    }
+    ensures failed { (e : _) → result ≡ Err e → D-Device.faulty fs.old.0 ≡ true × (e ≡ types.Io) }
+    ensures frame {
+        specs.Outside fs.old.1.fat_at (fs.old.1.fat_at + fs.old.1.copies * fs.old.1.copy_size)
+          (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    let mut i = from;
+    while i < cs.len() {
+        opened(&*fs);
+        match set_entry(fs, cs[i] as u64, 0) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        i += 1;
+    }
+    Ok(())
+}

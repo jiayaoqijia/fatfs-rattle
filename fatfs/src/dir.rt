@@ -313,14 +313,14 @@ pub fn long_name(r: &Run, b: &[u8], o: usize) -> Vec<u32>
 /// An entry of a directory: its name, short name, attributes, first cluster and size, and where it stands.
 #[derive(Clone, Drop)]
 pub struct Entry {
-    name: Vec<u32>,
-    short: Vec<u8>,
-    short_name: Vec<u32>,
-    attrs: u64,
-    first: u64,
-    size: u64,
-    at_index: u64,
-    from_index: u64,
+    pub(crate) name: Vec<u32>,
+    pub(crate) short: Vec<u8>,
+    pub(crate) short_name: Vec<u32>,
+    pub(crate) attrs: u64,
+    pub(crate) first: u64,
+    pub(crate) size: u64,
+    pub(crate) at_index: u64,
+    pub(crate) from_index: u64,
 }
 
 impl Model for Entry {
@@ -609,11 +609,43 @@ fn matches(e: &Entry, part: &[u8]) -> bool
 
 /// Whether the entry is "." or "..".
 #[total]
-fn is_dot(e: &Entry) -> bool
+pub fn is_dot(e: &Entry) -> bool
     ensures { result ≡ specs.is_dot e.now }
 {
     let n = e.short_name.len();
     e.attrs / 16 % 2 == 1 && (n == 1 || n == 2) && e.short_name[0] == 46 && e.short_name[n - 1] == 46
+}
+
+/// The first entry that a name gives, passing over "." and "..": its attributes, first cluster and size, and its slot.
+#[total]
+pub fn find_at(es: &[Entry], part: &[u8]) -> Result<(u64, u64, u64, u64), Error>
+    ensures {
+        result ≡ elim (specs.find es.now part.now) [ Err e ↦ Err e | Ok e ↦ Ok (e.attrs, e.first, e.size, e.at_index) ]
+    }
+{
+    let mut i = 0;
+    while i < es.len() {
+        if !is_dot(&es[i]) && matches(&es[i], part) {
+            return Ok((es[i].attrs, es[i].first, es[i].size, es[i].at_index));
+        }
+        i += 1;
+    }
+    Err(Error::NotFound)
+}
+
+/// Whether a directory has no entries but "." and "..".
+#[total]
+pub fn only_dots(es: &[Entry]) -> bool
+    ensures { result ≡ specs.all_dots es.now }
+{
+    let mut i = 0;
+    while i < es.len() {
+        if !is_dot(&es[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The attributes, first cluster and size of the first entry that the part of a path names, passing over "." and

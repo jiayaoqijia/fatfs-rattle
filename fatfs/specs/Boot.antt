@@ -48,6 +48,10 @@ pub record Geometry : Type 0 where
   pub clusters : ℕ
   -- The number of sectors.
   pub total : ℕ
+  -- How many copies of the table a write goes to, from `fat_at` on, and the size of each in bytes. It is all of them,
+  -- unless the flags of FAT32 turn copying off: then only the table in use.
+  pub copies : ℕ
+  pub copy_size : ℕ
 
 abbrev pub sector_size_ok : ℕ → Bool
 sector_size_ok b = eqb b 512 || eqb b 1024 || eqb b 2048 || eqb b 4096
@@ -112,6 +116,9 @@ f_clusters bs = (f_total bs - first_data bs) / f_per_cluster bs
 abbrev pub active : List ℕ → ℕ
 active bs = cond (eqb (f_flags bs / 128 % 2) 0) 0 (f_flags bs % 16)
 
+abbrev pub copied : List ℕ → ℕ
+copied bs = cond (eqb (f_flags bs / 128 % 2) 0) (f_fats bs) 1
+
 abbrev pub geometry : List ℕ → Geometry
 geometry bs =
   record {
@@ -119,7 +126,7 @@ geometry bs =
     kind = kind_by (is32 bs) (f_clusters bs); fat_at = (f_reserved bs + active bs * f_spf bs) * f_sector bs;
     root_at = (f_reserved bs + f_fats bs * f_spf bs) * f_sector bs; root_bytes = f_root_entries bs * 32;
     root_cluster = f_root_cluster bs; data_at = first_data bs * f_sector bs; clusters = f_clusters bs;
-    total = f_total bs }
+    total = f_total bs; copies = copied bs; copy_size = f_spf bs * f_sector bs }
 
 abbrev pub fault : BootFault → Result Geometry Error
 fault f = Err (Boot f)
@@ -175,6 +182,8 @@ Sane g size =
   × (g.fat_at ≤ g.root_at) × (g.root_at + g.root_bytes ≤ g.data_at) × (g.root_bytes < 2 ^ 21) × (g.data_at < 2 ^ 44)
   × (g.root_cluster < 2 ^ 32) × (g.clusters ≤ 268435445) × (g.total < 2 ^ 32) × (g.total * g.sector ≤ size)
   × (g.data_at + g.clusters * g.cluster ≤ g.total * g.sector) × (eqb g.kind 32 ≡ true → g.clusters ≤ 268435445)
+  × (512 ≤ g.fat_at) × (1 ≤ g.copies) × (g.copies < 256) × (g.fat_at + g.copies * g.copy_size ≤ g.root_at)
+  × (eqb g.kind 12 ≡ true → g.clusters < 4085)
 
 -- ---- Reads
 

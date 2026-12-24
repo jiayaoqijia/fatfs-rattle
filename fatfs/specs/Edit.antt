@@ -1,0 +1,191 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a change of a directory does to its entries: one more, one less, or one with another first cluster and size.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fatfs.specs.Entries use Entry, entries, is_dir
+from Rattle.fatfs.specs.Boot use Geometry, at
+from Rattle.fatfs.specs.Read use File, Tracks, entries_at, find, parts, start, utf8_name, walk
+from Rattle.fatfs.specs.Table use cluster_bytes, in_volume, raw, top
+from Rattle.fatfs.specs.Tree use count, is_dot
+from Rattle.fatfs.specs.Write use Bytes, DirHas, Freed, Held, Outside, in_region, patch, put, set_entry
+from Rattle.fatfs.types use Error, NotFound
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- `es2` is `es` with one more entry, at index `k`: of this name, these attributes, this first cluster and size.
+abbrev pub Added : List Entry → List Entry → ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+Added es es2 k name attrs first size =
+  (e : Entry) × (es2 ≡ take k es ++ (e ∷ drop k es)) × (k ≤ length es) × (utf8_name e ≡ name) × (e.attrs ≡ attrs)
+  × (e.first ≡ first) × (e.size ≡ size)
+
+-- `es2` is `es` without the entry at index `k`.
+abbrev pub Dropped : List Entry → List Entry → ℕ → Type 0
+Dropped es es2 k = (e : Entry) × (es ≡ take k es2 ++ (e ∷ drop k es2)) × (k ≤ length es2)
+
+-- `es2` is `es` with another first cluster and size in the entry at index `k`.
+abbrev pub Resized : List Entry → List Entry → ℕ → ℕ → ℕ → Type 0
+Resized es es2 k first size =
+  (e : Entry) × (es ≡ take k es ++ (e ∷ drop (k + 1) es))
+  × (es2 ≡ take k es ++ (record e { first = first; size = size } ∷ drop (k + 1) es))
+
+-- A plan to put an entry in the directory of bytes `b`: `grow` more bytes of zeros at its end, then `s` at entry `i`.
+abbrev pub Planned : List ℕ → Bool → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ → ℕ → Type 0
+Planned b hi32 name attrs first size i s grow b2 k =
+  (32 * i + length s ≤ length b + grow) × (b2 ≡ patch (b ++ replicate grow 0) (32 * i) s)
+  × (find (entries b hi32) name ≡ Err NotFound) × Added (entries b hi32) (entries b2 hi32) k name attrs first size
+
+-- The same for a plan to drop the entry at index `k`, and for one to give it another first cluster and size.
+abbrev pub PlannedDrop : List ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ → Type 0
+PlannedDrop b hi32 k i s b2 =
+  (32 * i + length s ≤ length b) × (b2 ≡ patch b (32 * i) s) × Dropped (entries b hi32) (entries b2 hi32) k
+
+abbrev pub PlannedSize : List ℕ → Bool → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+PlannedSize b hi32 k first size i s b2 =
+  (32 * i + length s ≤ length b) × (b2 ≡ patch b (32 * i) s) × Resized (entries b hi32) (entries b2 hi32) k first size
+
+-- ---- On the device
+
+-- Whatever happens to the directory at `d`: the root's region, unless that is the directory, and the data of every
+-- cluster in use that is not the directory's are as before.
+abbrev pub Elsewhere : List ℕ → List ℕ → Geometry → ℕ → Type 0
+Elsewhere old new g d =
+  (length new ≡ length old) × (in_region g d ≡ false → (i : ℕ) → g.root_at ≤ i → i < g.data_at → at new i ≡ at old i)
+  × ((cs : List ℕ) → DirHas old g d cs → (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → raw old g x ≢ 0
+      → cluster_bytes new g x ≡ cluster_bytes old g x)
+
+-- When it went well, the entries of the table for those clusters are as before too.
+abbrev pub TableKept : List ℕ → List ℕ → Geometry → ℕ → Type 0
+TableKept old new g d =
+  (cs : List ℕ) → DirHas old g d cs → (x : ℕ) → in_volume g x ≡ true → count x cs ≡ 0 → raw old g x ≢ 0
+    → raw new g x ≡ raw old g x
+
+-- The directory has the clusters it had, and maybe some that were free.
+abbrev pub Extended : List ℕ → List ℕ → Geometry → ℕ → Type 0
+Extended old new g d =
+  (cs : List ℕ) → DirHas old g d cs →
+    (ms : List ℕ) × DirHas new g d (cs ++ ms) × ((x : ℕ) → 0 < count x ms → raw old g x ≡ 0)
+
+-- The entries of the directory at `d` before and after, for each of the three changes.
+abbrev pub AddedIn : List ℕ → List ℕ → Geometry → ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+AddedIn old new g d name attrs first size =
+  (es : List Entry) → entries_at old g d ≡ Ok es →
+    (es2 : List Entry) × (entries_at new g d ≡ Ok es2) × (find es name ≡ Err NotFound)
+    × ((k : ℕ) × Added es es2 k name attrs first size)
+
+abbrev pub DroppedIn : List ℕ → List ℕ → Geometry → ℕ → ℕ → Type 0
+DroppedIn old new g d slot =
+  (es : List Entry) → entries_at old g d ≡ Ok es →
+    (es2 : List Entry) × (entries_at new g d ≡ Ok es2)
+    × ((k : ℕ) × (e : Entry) × (es ≡ take k es2 ++ (e ∷ drop k es2)) × (k ≤ length es2) × (e.at_index ≡ slot))
+
+abbrev pub ResizedIn : List ℕ → List ℕ → Geometry → ℕ → ℕ → ℕ → ℕ → Type 0
+ResizedIn old new g d slot first size =
+  (es : List Entry) → entries_at old g d ≡ Ok es →
+    (es2 : List Entry) × (entries_at new g d ≡ Ok es2)
+    × ((k : ℕ) × (e : Entry) × (es ≡ take k es ++ (e ∷ drop (k + 1) es)) × (e.at_index ≡ slot)
+        × (es2 ≡ take k es ++ (record e { first = first; size = size } ∷ drop (k + 1) es)))
+
+-- ---- Paths and handles
+
+unfoldable pub all_dots : List Entry → Bool
+all_dots [] = true
+all_dots (e ∷ es) = is_dot e && all_dots es
+
+-- The directory that all parts of a path but the last lead to, and the last part.
+abbrev pub split : List ℕ → Geometry → ℕ → List ℕ → Result (ℕ × List ℕ) Error
+split bs g d path =
+  let ps : List (List ℕ) = parts path in
+  cond (eqb (length ps) 0) (Err NotFound) (
+    elim (walk bs g d (take (length ps - 1) ps)) [ Err e ↦ Err e | Ok d2 ↦ Ok (d2, get_or ps (length ps - 1) []) ])
+
+-- A file open for reading and writing: its directory, the slot of its entry there, and the file.
+pub record Handle : Type 0 where
+  pub dir : ℕ
+  pub at : ℕ
+  pub file : File
+
+-- A handle whose file can be read and written on any volume: it keeps no cluster, and its position is in the file.
+abbrev pub Fresh : Handle → Type 0
+Fresh h = ((bs : List ℕ) (g : Geometry) → Tracks bs g h.file) × (h.file.pos ≤ h.file.size)
+
+-- Nothing changes from the table on: at most the numbers in the sector of hints before it.
+abbrev pub HintsOnly : List ℕ → List ℕ → Geometry → Type 0
+HintsOnly old new g = (length new ≡ length old) × ((i : ℕ) → g.fat_at ≤ i → at new i ≡ at old i)
+
+-- ---- Files and directories by path. Each change is a few steps, and the clauses name the device's bytes between them;
+-- `Lemmas.Steps` has what follows from all of them together.
+
+-- The entry `e` that a path names, in the directory at `d2`.
+abbrev pub Named : List ℕ → Geometry → ℕ → List ℕ → ℕ → Entry → Type 0
+Named bs g d path d2 e =
+  (name : List ℕ) × (es : List Entry) × (split bs g d path ≡ Ok (d2, name)) × (entries_at bs g d2 ≡ Ok es)
+  × (find es name ≡ Ok e)
+
+-- A new empty file: its entry is added, and nothing else in use changes.
+abbrev pub Created : List ℕ → List ℕ → Geometry → ℕ → List ℕ → Handle → Type 0
+Created old new g d path h =
+  (name : List ℕ) × (split old g d path ≡ Ok (h.dir, name)) × (h.file ≡ start 0 0)
+  × AddedIn old new g h.dir name 32 0 0 × TableKept old new g h.dir × Extended old new g h.dir × Elsewhere old new g h.dir
+
+-- The file that a path names, at its start.
+abbrev pub OpenedAt : List ℕ → Geometry → ℕ → List ℕ → Handle → Type 0
+OpenedAt bs g d path h =
+  (e : Entry) × Named bs g d path h.dir e × (h.at ≡ e.at_index) × (is_dir e.attrs ≡ false) × (h.file ≡ start e.first e.size)
+
+-- Only the table changes, and in it the entries of `cs`, which are free now.
+abbrev pub FreedOnly : List ℕ → List ℕ → Geometry → List ℕ → Type 0
+FreedOnly old new g cs = Freed old new g cs × Outside g.fat_at (g.fat_at + g.copies * g.copy_size) old new
+
+-- A file or directory goes: first its entry, then its clusters.
+abbrev pub Removed : List ℕ → List ℕ → Geometry → ℕ → List ℕ → Type 0
+Removed old new g d path =
+  (d2 : ℕ) × (e : Entry) × (cs : List ℕ) × (mid : List ℕ) × Named old g d path d2 e × Held old g e.first cs
+  × (is_dir e.attrs ≡ true → (inner : List Entry) × (entries_at old g e.first ≡ Ok inner) × (all_dots inner ≡ true))
+  × DroppedIn old mid g d2 e.at_index × TableKept old mid g d2 × Extended old mid g d2 × Elsewhere old mid g d2
+  × FreedOnly mid new g cs
+
+-- A file or directory gets another path: first the new entry is there, then the old one goes, and then ".." of a
+-- directory that moved to another one names that.
+abbrev pub Renamed : List ℕ → List ℕ → Geometry → ℕ → List ℕ → ℕ → List ℕ → Type 0
+Renamed old new g d path d3 to =
+  (d2 : ℕ) × (d4 : ℕ) × (name : List ℕ) × (e : Entry) × (x1 : List ℕ) × (x2 : List ℕ) × Named old g d path d2 e
+  × (split old g d3 to ≡ Ok (d4, name)) × AddedIn old x1 g d4 name e.attrs e.first e.size
+  × (Elsewhere old x1 g d4 × TableKept old x1 g d4 × Extended old x1 g d4)
+  × DroppedIn x1 x2 g d2 e.at_index × (Elsewhere x1 x2 g d2 × TableKept x1 x2 g d2 × Extended x1 x2 g d2)
+  × ((new ≡ x2)
+     ⊎ ((slot : ℕ) × ResizedIn x2 new g e.first slot d4 0
+        × (Elsewhere x2 new g e.first × TableKept x2 new g e.first × Extended x2 new g e.first)))
+
+-- The entries of a new directory: "." names it, and ".." the one that it is in, 0 for the root.
+abbrev pub Dotted : List Entry → ℕ → ℕ → Type 0
+Dotted es first up =
+  (a : Entry) × (b : Entry) × (es ≡ a ∷ (b ∷ [])) × (is_dot a ≡ true) × (is_dot b ≡ true) × (length a.short_name ≡ 1)
+  × (length b.short_name ≡ 2) × (a.first ≡ first) × (b.first ≡ up)
+
+-- A new empty directory: a free cluster `m` is taken, "." and ".." are written there, and then its entry is added.
+abbrev pub CreatedDir : List ℕ → List ℕ → Geometry → ℕ → List ℕ → ℕ → Type 0
+CreatedDir old new g d path m =
+  (d2 : ℕ) × (name : List ℕ) × (b : List ℕ) × (mid : List ℕ) × (split old g d path ≡ Ok (d2, name))
+  × (in_volume g m ≡ true) × (raw old g m ≡ 0) × (length b ≡ g.cluster) × Dotted (entries b (eqb g.kind 32)) m d2
+  × (mid ≡ put (set_entry old g m (top g)) g m 0 b)
+  × AddedIn mid new g d2 name 16 m 0 × TableKept mid new g d2 × Extended mid new g d2 × Elsewhere mid new g d2
+
+-- A file ends at its position: its entry says so first, then the table ends its chain after the `k` clusters that it
+-- still needs, and the others are free. A file that ends there or before stays as it is.
+abbrev pub Cut : List ℕ → List ℕ → Geometry → Handle → Handle → Type 0
+Cut old new g h h2 =
+  ((h.file.size ≤ h.file.pos) × (new ≡ old) × (h2 ≡ record h { file = record h.file { known = false } }))
+  ⊎ ((cs : List ℕ) × (k : ℕ) × (x1 : List ℕ) × (x2 : List ℕ) × (h.file.pos < h.file.size) × Held old g h.file.first cs
+     × (k ≤ length cs) × (h.file.pos ≤ k * g.cluster) × ((k ≡ 0) ⊎ ((k - 1) * g.cluster < h.file.pos))
+     × (h2 ≡ record h { file = record (start (cond (eqb k 0) 0 h.file.first) h.file.pos) { pos = h.file.pos } })
+     × ResizedIn old x1 g h.dir h.at (cond (eqb k 0) 0 h.file.first) h.file.pos
+     × TableKept old x1 g h.dir × Extended old x1 g h.dir × Elsewhere old x1 g h.dir × Bytes x1
+     × (((k ≡ 0) × (x2 ≡ x1)) ⊎ ((0 < k) × (x2 ≡ set_entry x1 g (get_or cs (k - 1) 0) (top g))))
+     × FreedOnly x2 new g (drop k cs))

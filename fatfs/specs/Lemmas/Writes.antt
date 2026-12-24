@@ -1,0 +1,509 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What follows from a write: which bytes it leaves alone, and that a number written is read back.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, at, le
+from Rattle.fatfs.specs.Boot use
+    Sane, active, checks, f_clusters, f_info, kind_by, f_reserved, f_sector, f_spf, fault, geometry, info_ok, is32, kind_ok, sector_size_ok, volume
+from Rattle.fatfs.types use BootFault, Error, InfoSignature
+from RattleGenerated.Prelude use Err, Ok, Result, not, ◌&&◌
+from Rattle.fatfs.specs.Table use in_volume, raw, top
+from Rattle.fatfs.specs.Write use Bytes, Fits, Outside, Roomy, entry_data, merge, patch, place, set_copies, set_entry, slot_at, to_le, width
+from native.List use
+    ext_get_or, lengths, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length-append, length-drop, length-take_of_le
+from native.Nat use add-mul, mod-lt, mul-le-mul_right, pow-suc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub patch-length : (bs d : List ℕ) (off : ℕ) → off + length d ≤ length bs → length (patch bs off d) ≡ length bs
+patch-length bs d off h =
+  omega (h, length-append (take off bs) (d ++ drop (off + length d) bs), length-append d (drop (off + length d) bs)
+        , length-take_of_le off bs (omega h), length-drop (off + length d) bs)
+
+-- Below `off` a byte stays.
+pub patch-before : (bs d : List ℕ) (off i : ℕ) → off ≤ length bs → i < off → at (patch bs off d) i ≡ at bs i
+patch-before bs d off i h l =
+  let e : length (take off bs) ≡ off = length-take_of_le off bs h in
+  get_or-append (take off bs) (d ++ drop (off + length d) bs) 0 i (omega (e, l)) ∙ get_or-take off bs i 0 l
+
+-- The bytes written.
+pub patch-in : (bs d : List ℕ) (off j : ℕ) → off ≤ length bs → j < length d → at (patch bs off d) (off + j) ≡ at d j
+patch-in bs d off j h l =
+  let e : length (take off bs) ≡ off = length-take_of_le off bs h in
+  let k : off + j - length (take off bs) ≡ j = omega e in
+  get_or-append_right (take off bs) (d ++ drop (off + length d) bs) 0 (off + j) (omega e)
+    ∙ ap (λ x. get_or (d ++ drop (off + length d) bs) x 0) k ∙ get_or-append d (drop (off + length d) bs) 0 j l
+
+-- After them a byte stays.
+pub patch-after : (bs d : List ℕ) (off i : ℕ) → off ≤ length bs → off + length d ≤ i → at (patch bs off d) i ≡ at bs i
+patch-after bs d off i h l =
+  let e : length (take off bs) ≡ off = length-take_of_le off bs h in
+  let r : List ℕ = drop (off + length d) bs in
+  get_or-append_right (take off bs) (d ++ r) 0 i (omega (e, l))
+    ∙ get_or-append_right d r 0 (i - length (take off bs)) (omega (e, l))
+    ∙ get_or-drop (off + length d) bs (i - length (take off bs) - length d) 0
+    ∙ ap (λ x. get_or bs x 0) (omega (e, l))
+
+pub patch-outside : (bs d : List ℕ) (off : ℕ) → off + length d ≤ length bs → Outside off (off + length d) bs (patch bs off d)
+patch-outside bs d off h =
+  (patch-length bs d off h, λ i w. elim w [ inl l ↦ patch-before bs d off i (omega h) l | inr l ↦ patch-after bs d off i (omega h) l ])
+
+-- ---- Changes that stay inside a range
+
+pub outside-refl : (a b : ℕ) (bs : List ℕ) → Outside a b bs bs
+outside-refl a b bs = (refl, λ i w. refl)
+
+pub outside-trans : (a b : ℕ) (x y z : List ℕ) → Outside a b x y → Outside a b y z → Outside a b x z
+outside-trans a b x y z p q = (q.0 ∙ p.0, λ i w. q.1 i w ∙ p.1 i w)
+
+pub outside-wider : (a b c d : ℕ) (x y : List ℕ) → c ≤ a → b ≤ d → Outside a b x y → Outside c d x y
+outside-wider a b c d x y h k p =
+  (p.0, λ i w. p.1 i (elim w [ inl l ↦ inl (omega (l, h)) | inr l ↦ inr (omega (l, k)) ]))
+
+-- ---- Numbers in bytes
+
+pub to_le-length : (n v : ℕ) → length (to_le n v) ≡ n
+unfolding to_le
+to_le-length zero v = refl
+to_le-length (suc n) v = ap suc (to_le-length n (v / 256))
+
+pub le-suc : (bs : List ℕ) (i n : ℕ) → le bs i (suc n) ≡ le bs i n + at bs (i + n) * 256 ^ n
+unfolding le
+le-suc bs i n = refl
+
+pub le-zero : (bs : List ℕ) (i : ℕ) → le bs i 0 ≡ 0
+unfolding le
+le-zero bs i = refl
+
+-- `le` reads only the bytes in its range.
+pub le-ext : (a b : List ℕ) (i k n : ℕ) → ((j : ℕ) → j < n → at a (i + j) ≡ at b (k + j)) → le a i n ≡ le b k n
+le-ext a b i k zero h = le-zero a i ∙ sym (le-zero b k)
+le-ext a b i k (suc n) h =
+  le-suc a i n ∙ ap (λ x. x + at a (i + n) * 256 ^ n) (le-ext a b i k n (λ j l. h j (omega l)))
+    ∙ ap (λ y. le b k n + y * 256 ^ n) (h n omega) ∙ sym (le-suc b k n)
+
+pub le-cons : (x : ℕ) (xs : List ℕ) (n : ℕ) → le (x ∷ xs) 0 (suc n) ≡ x + 256 * le xs 0 n
+le-cons x xs zero =
+  le-suc (x ∷ xs) 0 0 ∙ omega (le-zero (x ∷ xs) 0, le-zero xs 0)
+le-cons x xs (suc n) =
+  let ih = le-cons x xs n in
+  let z : 0 + suc n ≡ suc (0 + n) = omega in
+  let a : at (x ∷ xs) (0 + suc n) ≡ at xs (0 + n) = ap (λ k. at (x ∷ xs) k) z in
+  let p : 256 ^ suc n ≡ 256 ^ n * 256 = pow-suc 256 n in
+  le-suc (x ∷ xs) 0 (suc n) ∙ grind (ih, a, p, le-suc xs 0 n)
+
+-- A number written in enough bytes is read back.
+pub le-to_le : (n v : ℕ) → v < 256 ^ n → le (to_le n v) 0 n ≡ v
+unfolding to_le
+le-to_le zero v h = le-zero [] 0 ∙ omega h
+le-to_le (suc n) v h =
+  let p : 256 ^ suc n ≡ 256 ^ n * 256 = pow-suc 256 n in
+  let q : v / 256 < 256 ^ n = omega (h, p) in
+  le-cons (v % 256) (to_le n (v / 256)) n ∙ omega (le-to_le n (v / 256) q)
+
+pub le-patch : (bs : List ℕ) (off n v : ℕ) → off + n ≤ length bs → v < 256 ^ n → le (patch bs off (to_le n v)) off n ≡ v
+le-patch bs off n v h l =
+  let e : length (to_le n v) ≡ n = to_le-length n v in
+  le-ext (patch bs off (to_le n v)) (to_le n v) off 0 n
+    (λ j k. let z : j ≡ 0 + j = omega in
+       patch-in bs (to_le n v) off j (omega h) (omega (e, k)) ∙ ap (λ x. at (to_le n v) x) z)
+  ∙ le-to_le n v l
+
+pub le-one : (bs : List ℕ) (i : ℕ) → le bs i 1 ≡ at bs i
+le-one bs i = le-suc bs i 0 ∙ omega (le-zero bs i, ap (λ x. at bs x) (plus-zero i))
+  where
+    plus-zero : (i : ℕ) → i + 0 ≡ i
+    plus-zero i = omega
+
+pub le-two : (bs : List ℕ) (i : ℕ) → le bs i 2 ≡ at bs i + 256 * at bs (i + 1)
+le-two bs i = le-suc bs i 1 ∙ omega (le-one bs i)
+
+pub le-small : (bs : List ℕ) (i n : ℕ) → Bytes bs → le bs i n < 256 ^ n
+le-small bs i zero h = omega (le-zero bs i)
+le-small bs i (suc n) h =
+  let p : 256 ^ suc n ≡ 256 ^ n * 256 = pow-suc 256 n in
+  let a : at bs (i + n) + 1 ≤ 256 = omega (h (i + n)) in
+  let m : (at bs (i + n) + 1) * 256 ^ n ≤ 256 * 256 ^ n = mul-le-mul_right (256 ^ n) a in
+  let e : (at bs (i + n) + 1) * 256 ^ n ≡ at bs (i + n) * 256 ^ n + 1 * 256 ^ n = add-mul (at bs (i + n)) 1 (256 ^ n) in
+  omega (le-suc bs i n, le-small bs i n h, p, m, e)
+
+-- ---- One entry of the table
+
+pub kind-cases : (k : ℕ) → kind_ok k ≡ true → (k ≡ 12) ⊎ ((k ≡ 16) ⊎ (k ≡ 32))
+kind-cases k h = grind (h)
+
+pub entry-length : (bs : List ℕ) (g : Geometry) (n v o : ℕ) → length (entry_data bs g n v o) ≡ width g
+entry-length bs g n v o = to_le-length (width g) (merge g n (le bs o (width g)) v)
+
+-- If the table has an entry for every cluster, that of each cluster of the volume fits, and can hold its number.
+pub roomy-fits : (g : Geometry) (size n : ℕ) → Sane g size → Roomy g → in_volume g n ≡ true
+  → (n < 2 ^ 32) × Fits g n × (n ≤ top g)
+roomy-fits g size n s r i =
+  let q : (2 ≤ n) × (n < g.clusters + 2) = grind (i) in
+  let c : g.clusters ≤ 268435445 = s.12 in
+  elim (kind-cases g.kind s.5) [
+    inl e ↦
+      let k : g.clusters < 4085 = s.21 (rw e refl) in
+      let pn : place g n ≡ n + n / 2 = rw e refl in
+      let pc : place g (g.clusters + 1) ≡ g.clusters + 1 + (g.clusters + 1) / 2 = rw e refl in
+      let t : top g ≡ 4095 = rw e refl in
+      (omega (q, c), omega (q, r, pn, pc), omega (q, k, t))
+  | inr p ↦ elim p [
+      inl e ↦
+        let k : g.clusters < 65525 = s.6 (rw e refl) in
+        let pn : place g n ≡ 2 * n = rw e refl in
+        let pc : place g (g.clusters + 1) ≡ 2 * (g.clusters + 1) = rw e refl in
+        let t : top g ≡ 65535 = rw e refl in
+        (omega (q, c), omega (q, r, pn, pc), omega (q, k, t))
+    | inr e ↦
+        let pn : place g n ≡ 4 * n = rw e refl in
+        let pc : place g (g.clusters + 1) ≡ 4 * (g.clusters + 1) = rw e refl in
+        let t : top g ≡ 268435455 = rw e refl in
+        (omega (q, c), omega (q, r, pn, pc), omega (q, c, t)) ] ]
+
+-- The entry of a cluster that fits lies in its copy of the table, and the copies in the device.
+pub slot-in : (g : Geometry) (size n c : ℕ) → Sane g size → Fits g n → c < g.copies
+  → (g.fat_at + c * g.copy_size ≤ slot_at g n c) × (slot_at g n c + width g ≤ g.fat_at + (c + 1) * g.copy_size)
+    × (g.fat_at + (c + 1) * g.copy_size ≤ g.fat_at + g.copies * g.copy_size)
+    × (g.fat_at + g.copies * g.copy_size ≤ size)
+slot-in g size n c s f h =
+  let e : (c + 1) * g.copy_size ≡ c * g.copy_size + 1 * g.copy_size = add-mul c 1 g.copy_size in
+  let m : (c + 1) * g.copy_size ≤ g.copies * g.copy_size = mul-le-mul_right g.copy_size (omega h) in
+  (omega, omega (e, f), omega m, omega (s.8, s.14, s.15, s.20))
+
+-- The first `k` copies hold all that a change of an entry touches in them.
+pub copies-outside : (bs : List ℕ) (g : Geometry) (n v k : ℕ) → Sane g (length bs) → Fits g n → k ≤ g.copies
+  → Outside g.fat_at (g.fat_at + k * g.copy_size) bs (set_copies bs g n v k)
+unfolding set_copies
+copies-outside bs g n v zero s f h = outside-refl g.fat_at (g.fat_at + 0 * g.copy_size) bs
+copies-outside bs g n v (suc c) s f h =
+  let b : List ℕ = set_copies bs g n v c in
+  let o : ℕ = slot_at g n c in
+  let d : List ℕ = entry_data b g n v o in
+  let ih : Outside g.fat_at (g.fat_at + c * g.copy_size) bs b = copies-outside bs g n v c s f (omega h) in
+  let i = slot-in g (length bs) n c s f (omega h) in
+  let l : length d ≡ width g = entry-length b g n v o in
+  let e : (c + 1) * g.copy_size ≡ c * g.copy_size + 1 * g.copy_size = add-mul c 1 g.copy_size in
+  let e2 : suc c * g.copy_size ≡ (c + 1) * g.copy_size = ap (λ x. x * g.copy_size) (one-more c) in
+  let p : Outside o (o + length d) b (patch b o d) = patch-outside b d o (omega (l, i.1, i.2, i.3, ih.0)) in
+  outside-trans g.fat_at (g.fat_at + suc c * g.copy_size) bs b (patch b o d)
+    (outside-wider g.fat_at (g.fat_at + c * g.copy_size) g.fat_at (g.fat_at + suc c * g.copy_size) bs b omega (omega (e, e2)) ih)
+    (outside-wider o (o + length d) g.fat_at (g.fat_at + suc c * g.copy_size) b (patch b o d) (omega i.0) (omega (l, i.1, e2)) p)
+  where
+    one-more : (c : ℕ) → suc c ≡ c + 1
+    one-more c = omega
+
+-- A change of an entry touches nothing but the table.
+pub set-outside : (bs : List ℕ) (g : Geometry) (n v : ℕ) → Sane g (length bs) → Fits g n
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs (set_entry bs g n v)
+set-outside bs g n v s f = copies-outside bs g n v g.copies s f omega
+
+-- The table in use is the first copy: the writes to the others leave it as the first write made it.
+pub first-copy : (bs : List ℕ) (g : Geometry) (n v k i : ℕ) → Sane g (length bs) → Fits g n → suc k ≤ g.copies
+  → i < g.fat_at + g.copy_size
+  → at (set_copies bs g n v (suc k)) i ≡ at (patch bs (slot_at g n 0) (entry_data bs g n v (slot_at g n 0))) i
+unfolding set_copies
+first-copy bs g n v zero i s f h l = refl
+first-copy bs g n v (suc k) i s f h l =
+  let b : List ℕ = set_copies bs g n v (suc k) in
+  let o : ℕ = slot_at g n (suc k) in
+  let e : suc k * g.copy_size ≡ k * g.copy_size + g.copy_size = more k g.copy_size in
+  let w = slot-in g (length bs) n (suc k) s f (omega h) in
+  let lb : length b ≡ length bs = (copies-outside bs g n v (suc k) s f (omega h)).0 in
+  patch-before b (entry_data b g n v o) o i (omega (w, lb)) (omega (l, e))
+    ∙ first-copy bs g n v k i s f (omega h) l
+  where
+    more : (k s : ℕ) → suc k * s ≡ k * s + s
+    more k s = ap (λ x. x * s) (one k) ∙ add-mul k 1 s ∙ omega
+      where
+        one : (k : ℕ) → suc k ≡ k + 1
+        one k = omega
+
+-- ---- What the entry of each cluster is afterwards
+
+-- The bits of an entry in the number that its bytes hold.
+abbrev pub pull : Geometry → ℕ → ℕ → ℕ
+pull g n x =
+  cond (eqb g.kind 12) (cond (eqb (n % 2) 0) (x % 4096) (x / 16)) (cond (eqb g.kind 16) x (x % 268435456))
+
+pub raw-pull : (bs : List ℕ) (g : Geometry) (n : ℕ) → kind_ok g.kind ≡ true
+  → raw bs g n ≡ pull g n (le bs (slot_at g n 0) (width g))
+raw-pull bs g n k = elim (kind-cases g.kind k) [
+    inl e ↦
+      let p : g.fat_at + n + n / 2 ≡ g.fat_at + 0 * g.copy_size + (n + n / 2) = omega in
+      rw e (ap (λ i. cond (eqb (n % 2) 0) (le bs i 2 % 4096) (le bs i 2 / 16)) p)
+  | inr r ↦ elim r [
+      inl e ↦
+        let p : g.fat_at + 2 * n ≡ g.fat_at + 0 * g.copy_size + 2 * n = omega in
+        rw e (ap (λ i. le bs i 2) p)
+    | inr e ↦
+        let p : g.fat_at + 4 * n ≡ g.fat_at + 0 * g.copy_size + 4 * n = omega in
+        rw e (ap (λ i. le bs i 4 % 268435456) p) ] ]
+
+pub merge-small : (g : Geometry) (n old v : ℕ) → kind_ok g.kind ≡ true → old < 256 ^ width g → v ≤ top g
+  → merge g n old v < 256 ^ width g
+merge-small g n old v k = elim (kind-cases g.kind k) [
+    inl e ↦ rw e (λ h l. grind (h, l))
+  | inr r ↦ elim r [ inl e ↦ rw e (λ h l. omega l) | inr e ↦ rw e (λ h l. omega (h, l)) ] ]
+
+pub pull-merge : (g : Geometry) (n old v : ℕ) → kind_ok g.kind ≡ true → v ≤ top g → pull g n (merge g n old v) ≡ v
+pull-merge g n old v k = elim (kind-cases g.kind k) [
+    inl e ↦ rw e (λ l. grind (l))
+  | inr r ↦ elim r [ inl e ↦ rw e (λ l. refl) | inr e ↦ rw e (λ l. omega l) ] ]
+
+-- The table in use, once the entry is written: the bytes of the first copy.
+pub raw-first : (bs : List ℕ) (g : Geometry) (n v m : ℕ) → Sane g (length bs) → Fits g n → Fits g m
+  → raw (set_entry bs g n v) g m
+    ≡ pull g m (le (patch bs (slot_at g n 0) (entry_data bs g n v (slot_at g n 0))) (slot_at g m 0) (width g))
+raw-first bs g n v m s f fm =
+  let P : List ℕ = patch bs (slot_at g n 0) (entry_data bs g n v (slot_at g n 0)) in
+  let c : g.copies ≡ suc (g.copies - 1) = omega s.18 in
+  let e : le (set_entry bs g n v) (slot_at g m 0) (width g) ≡ le P (slot_at g m 0) (width g) =
+    le-ext (set_entry bs g n v) P (slot_at g m 0) (slot_at g m 0) (width g) (λ j l.
+      ap (λ k. at (set_copies bs g n v k) (slot_at g m 0 + j)) c
+        ∙ first-copy bs g n v (g.copies - 1) (slot_at g m 0 + j) s f (omega c) (omega (fm, l))) in
+  raw-pull (set_entry bs g n v) g m s.5 ∙ ap (pull g m) e
+
+-- The entry written is read back.
+pub set-same : (bs : List ℕ) (g : Geometry) (n v : ℕ) → Bytes bs → Sane g (length bs) → Fits g n → v ≤ top g
+  → raw (set_entry bs g n v) g n ≡ v
+set-same bs g n v b s f l =
+  let o : ℕ = slot_at g n 0 in
+  let old : ℕ = le bs o (width g) in
+  let i = slot-in g (length bs) n 0 s f (omega s.18) in
+  raw-first bs g n v n s f f
+    ∙ ap (pull g n) (le-patch bs o (width g) (merge g n old v) (omega i)
+        (merge-small g n old v s.5 (le-small bs o (width g) b) l))
+    ∙ pull-merge g n old v s.5 l
+
+-- Two clusters whose entries share no byte.
+pub set-apart : (bs : List ℕ) (g : Geometry) (n v m : ℕ) → Sane g (length bs) → Fits g n → Fits g m
+  → (place g m + width g ≤ place g n) ⊎ (place g n + width g ≤ place g m)
+  → raw (set_entry bs g n v) g m ≡ raw bs g m
+set-apart bs g n v m s f fm d =
+  let o : ℕ = slot_at g n 0 in
+  let D : List ℕ = entry_data bs g n v o in
+  let ld : length D ≡ width g = entry-length bs g n v o in
+  let i = slot-in g (length bs) n 0 s f (omega s.18) in
+  let po : Outside o (o + length D) bs (patch bs o D) = patch-outside bs D o (omega (i, ld)) in
+  raw-first bs g n v m s f fm
+    ∙ ap (pull g m) (le-ext (patch bs o D) bs (slot_at g m 0) (slot_at g m 0) (width g) (λ j l.
+        po.1 (slot_at g m 0 + j) (elim d [ inl a ↦ inl (omega (a, l)) | inr a ↦ inr (omega (a, l, ld)) ])))
+    ∙ sym (raw-pull bs g m s.5)
+
+-- FAT12: a cluster's entry and the next one's share a byte, of which each keeps its half.
+pub two-first : (x : ℕ) → at (to_le 2 x) 0 ≡ x % 256
+unfolding to_le
+two-first x = refl
+
+pub two-second : (x : ℕ) → at (to_le 2 x) 1 ≡ x / 256 % 256
+unfolding to_le
+two-second x = refl
+
+-- The entry after the one written, which starts in its second byte.
+pub half-after : (bs : List ℕ) (o v : ℕ) → Bytes bs → o + 2 ≤ length bs → v < 4096
+  → le (patch bs o (to_le 2 (le bs o 2 / 4096 * 4096 + v))) (o + 1) 2 / 16 ≡ le bs (o + 1) 2 / 16
+half-after bs o v b h l =
+  let x : ℕ = le bs o 2 / 4096 * 4096 + v in
+  let D : List ℕ = to_le 2 x in
+  let ld : length D ≡ 2 = to_le-length 2 x in
+  let a1 : at (patch bs o D) (o + 1) ≡ x / 256 % 256 = patch-in bs D o 1 (omega h) (omega ld) ∙ two-second x in
+  let a2 : at (patch bs o D) (o + 1 + 1) ≡ at bs (o + 1 + 1) = patch-after bs D o (o + 1 + 1) (omega h) (omega ld) in
+  omega (le-two (patch bs o D) (o + 1), le-two bs (o + 1), le-two bs o, a1, a2, b o, b (o + 1), b (o + 1 + 1), l)
+
+-- The entry before it, which ends in its first byte.
+pub half-before : (bs : List ℕ) (o v : ℕ) → Bytes bs → o + 1 + 2 ≤ length bs → v < 4096
+  → le (patch bs (o + 1) (to_le 2 (le bs (o + 1) 2 % 16 + v * 16))) o 2 % 4096 ≡ le bs o 2 % 4096
+half-before bs o v b h l =
+  let x : ℕ = le bs (o + 1) 2 % 16 + v * 16 in
+  let D : List ℕ = to_le 2 x in
+  let ld : length D ≡ 2 = to_le-length 2 x in
+  let z : at (patch bs (o + 1) D) (o + 1) ≡ at (patch bs (o + 1) D) (o + 1 + 0) =
+    let y : o + 1 ≡ o + 1 + 0 = omega in ap (λ k. at (patch bs (o + 1) D) k) y in
+  let a1 : at (patch bs (o + 1) D) (o + 1) ≡ x % 256 = z ∙ patch-in bs D (o + 1) 0 (omega h) (omega ld) ∙ two-first x in
+  let a0 : at (patch bs (o + 1) D) o ≡ at bs o = patch-before bs D (o + 1) o (omega h) omega in
+  omega (le-two (patch bs (o + 1) D) o, le-two bs (o + 1), le-two bs o, a1, a0, b o, b (o + 1), b (o + 1 + 1), l)
+
+pub pull-odd : (g : Geometry) (m x : ℕ) → g.kind ≡ 12 → m % 2 ≡ 1 → pull g m x ≡ x / 16
+pull-odd g m x e o = rw (e, o) refl
+
+pub pull-even : (g : Geometry) (m x : ℕ) → g.kind ≡ 12 → m % 2 ≡ 0 → pull g m x ≡ x % 4096
+pull-even g m x e o = rw (e, o) refl
+
+pub data-even : (bs : List ℕ) (g : Geometry) (n v o : ℕ) → g.kind ≡ 12 → n % 2 ≡ 0
+  → entry_data bs g n v o ≡ to_le 2 (le bs o 2 / 4096 * 4096 + v)
+data-even bs g n v o e q = rw (e, q) refl
+
+pub data-odd : (bs : List ℕ) (g : Geometry) (n v o : ℕ) → g.kind ≡ 12 → n % 2 ≡ 1
+  → entry_data bs g n v o ≡ to_le 2 (le bs o 2 % 16 + v * 16)
+data-odd bs g n v o e q = rw (e, q) refl
+
+-- The entry of every other cluster stays.
+pub set-other : (bs : List ℕ) (g : Geometry) (n v m : ℕ) → Bytes bs → Sane g (length bs) → Fits g n → Fits g m
+  → v ≤ top g → m ≢ n → raw (set_entry bs g n v) g m ≡ raw bs g m
+set-other bs g n v m b s f fm l ne = elim (kind-cases g.kind s.5) [
+    inl e ↦
+      let pn : place g n ≡ n + n / 2 = rw e refl in
+      let pm : place g m ≡ m + m / 2 = rw e refl in
+      let w : width g ≡ 2 = rw e refl in
+      let tp : top g ≡ 4095 = rw e refl in
+      let i = slot-in g (length bs) n 0 s f (omega s.18) in
+      let cases : ((place g m + width g ≤ place g n) ⊎ (place g n + width g ≤ place g m))
+          ⊎ (((m ≡ n + 1) × (n % 2 ≡ 0)) ⊎ ((n ≡ m + 1) × (m % 2 ≡ 0))) = grind (pn, pm, w, ne) in
+      elim cases [
+        inl d ↦ set-apart bs g n v m s f fm d
+      | inr r ↦ elim r [
+          inl q ↦
+            let sm : slot_at g m 0 ≡ slot_at g n 0 + 1 = omega (pn, pm, q) in
+            let odd : m % 2 ≡ 1 = omega q in
+            raw-first bs g n v m s f fm
+              ∙ pull-odd g m (le (patch bs (slot_at g n 0) (entry_data bs g n v (slot_at g n 0))) (slot_at g m 0) (width g)) e odd
+              ∙ ap (λ d. le (patch bs (slot_at g n 0) d) (slot_at g m 0) (width g) / 16) (data-even bs g n v (slot_at g n 0) e q.1)
+              ∙ le-at (patch bs (slot_at g n 0) (to_le 2 (le bs (slot_at g n 0) 2 / 4096 * 4096 + v))) sm w 16
+              ∙ half-after bs (slot_at g n 0) v b (omega (i, w)) (omega (l, tp))
+              ∙ sym (le-at bs sm w 16)
+              ∙ sym (pull-odd g m (le bs (slot_at g m 0) (width g)) e odd) ∙ sym (raw-pull bs g m s.5)
+        | inr q ↦
+            let sn : slot_at g n 0 ≡ slot_at g m 0 + 1 = omega (pn, pm, q) in
+            let odd : n % 2 ≡ 1 = omega q in
+            raw-first bs g n v m s f fm
+              ∙ pull-even g m (le (patch bs (slot_at g n 0) (entry_data bs g n v (slot_at g n 0))) (slot_at g m 0) (width g)) e q.1
+              ∙ ap (λ d. le (patch bs (slot_at g n 0) d) (slot_at g m 0) (width g) % 4096) (data-odd bs g n v (slot_at g n 0) e odd)
+              ∙ ap (λ o. le (patch bs o (to_le 2 (le bs o 2 % 16 + v * 16))) (slot_at g m 0) (width g) % 4096) sn
+              ∙ ap (λ k. le (patch bs (slot_at g m 0 + 1) (to_le 2 (le bs (slot_at g m 0 + 1) 2 % 16 + v * 16))) (slot_at g m 0) k % 4096) w
+              ∙ half-before bs (slot_at g m 0) v b (omega (i, w, sn)) (omega (l, tp))
+              ∙ sym (ap (λ k. le bs (slot_at g m 0) k % 4096) w)
+              ∙ sym (pull-even g m (le bs (slot_at g m 0) (width g)) e q.1) ∙ sym (raw-pull bs g m s.5) ] ]
+  | inr r ↦
+      set-apart bs g n v m s f fm (elim r [ inl e ↦ rw e (grind (ne)) | inr e ↦ rw e (grind (ne)) ]) ]
+  where
+    le-at : (xs : List ℕ) {i j k : ℕ} → i ≡ j → k ≡ 2 → (d : ℕ) → le xs i k / d ≡ le xs j 2 / d
+    le-at xs p q d = rw (p, q) refl
+
+-- ---- The boot sector and the sector of hints lie before the table, so a change after them leaves the same volume
+
+pub peel : (c : Bool) (f : BootFault) (r : Result Geometry Error) (g : Geometry) → cond c (fault f) r ≡ Ok g
+  → (c ≡ false) × (r ≡ Ok g)
+peel true f r g h = absurd (cc h)
+peel false f r g h = (refl, h)
+
+-- What the checks of a volume say about its sector of hints.
+pub checks-say : (t : List ℕ) (size : ℕ) (g : Geometry) → checks t size ≡ Ok g
+  → (is32 t ≡ true → f_info t < f_reserved t) × (512 ≤ f_sector t) × (geometry t ≡ g)
+checks-say t size g h0 = (λ i. grind (h0, i), grind (h0), grind (h0))
+
+-- The info sector lies before the table.
+pub hints-before : (t : List ℕ) → f_info t < f_reserved t → 512 ≤ f_sector t
+  → f_info t * f_sector t + 512 ≤ (geometry t).fat_at
+hints-before t h s =
+  let a : (f_info t + 1) * f_sector t ≤ (f_reserved t + active t * f_spf t) * f_sector t = mul-le-mul_right (f_sector t) (omega h) in
+  omega (a, add-mul (f_info t) 1 (f_sector t), s)
+
+pub same-take : (a b : ℕ) (x y : List ℕ) (o n : ℕ) → Outside a b x y → o + n ≤ a → take n (drop o y) ≡ take n (drop o x)
+same-take a b x y o n p h =
+  ext_get_or 0 (take n (drop o y)) (take n (drop o x)) (grind (lengths, p.0))
+    (λ i l.
+      let li : i < n = grind (lengths, l) in
+      get_or-take n (drop o y) i 0 li ∙ get_or-drop o y i 0 ∙ p.1 (o + i) (inl (omega (li, h)))
+        ∙ sym (get_or-take n (drop o x) i 0 li ∙ get_or-drop o x i 0))
+
+pub same-take-after : (a b : ℕ) (x y : List ℕ) (o n : ℕ) → Outside a b x y → b ≤ o → take n (drop o y) ≡ take n (drop o x)
+same-take-after a b x y o n p h =
+  ext_get_or 0 (take n (drop o y)) (take n (drop o x)) (grind (lengths, p.0))
+    (λ i l.
+      let li : i < n = grind (lengths, l) in
+      get_or-take n (drop o y) i 0 li ∙ get_or-drop o y i 0 ∙ p.1 (o + i) (inr (omega h))
+        ∙ sym (get_or-take n (drop o x) i 0 li ∙ get_or-drop o x i 0))
+
+abbrev pub opened : List ℕ → List ℕ → Result Geometry Error → Result Geometry Error
+opened dev t r =
+  elim r [
+    Err e ↦ Err e
+  | Ok g ↦
+      cond (is32 t && not (info_ok (take 512 (drop (f_info t * f_sector t) dev)))) (fault InfoSignature) (Ok g) ]
+
+pub opened-same : (dev dev2 t : List ℕ) (r : Result Geometry Error) (g : Geometry)
+  → ((g2 : Geometry) → r ≡ Ok g2 → is32 t ≡ true → take 512 (drop (f_info t * f_sector t) dev2) ≡ take 512 (drop (f_info t * f_sector t) dev))
+  → opened dev t r ≡ Ok g → opened dev2 t r ≡ Ok g
+opened-same dev dev2 t (Err e) g f h = h
+opened-same dev dev2 t (Ok g2) g f h = go (is32 t) (f g2 refl) h
+  where
+    go : (c : Bool) → (c ≡ true → take 512 (drop (f_info t * f_sector t) dev2) ≡ take 512 (drop (f_info t * f_sector t) dev))
+      → cond (c && not (info_ok (take 512 (drop (f_info t * f_sector t) dev)))) (fault InfoSignature) (Ok g2) ≡ Ok g
+      → cond (c && not (info_ok (take 512 (drop (f_info t * f_sector t) dev2)))) (fault InfoSignature) (Ok g2) ≡ Ok g
+    go false p h = h
+    go true p h = rw (p refl) h
+
+pub ok-of : (r : Result Geometry Error) (dev t : List ℕ) (g : Geometry) → opened dev t r ≡ Ok g → r ≡ Ok g
+ok-of (Err e) dev t g h = absurd (cc h)
+ok-of (Ok g2) dev t g h = (peel _ _ _ g h).1
+
+pub volume-stays : (bs bs2 : List ℕ) (g : Geometry) (a b : ℕ) → volume bs ≡ Ok g → 512 ≤ g.fat_at → g.fat_at ≤ a
+  → Outside a b bs bs2 → volume bs2 ≡ Ok g
+volume-stays bs bs2 g a b h f l p =
+  let h1 = peel _ _ _ g h in
+  let t : List ℕ = take 512 bs in
+  let k : opened bs t (checks t (length bs)) ≡ Ok g = h1.1 in
+  let c : checks t (length bs) ≡ Ok g = ok-of (checks t (length bs)) bs t g k in
+  let y = checks-say t (length bs) g c in
+  let e : take 512 bs2 ≡ t = same-take a b bs bs2 0 512 p (omega (f, l)) in
+  let k2 : opened bs2 t (checks t (length bs)) ≡ Ok g =
+    opened-same bs bs2 t (checks t (length bs)) g
+      (λ g2 q i.
+        let z : f_info t * f_sector t + 512 ≤ g.fat_at = subst (λ x. f_info t * f_sector t + 512 ≤ x.fat_at) y.2 (hints-before t (y.0 i) y.1) in
+        same-take a b bs bs2 (f_info t * f_sector t) 512 p (omega (z, l))) k in
+  rw (p.0, h1.0, e) k2
+
+pub sane-stays : (bs bs2 : List ℕ) (g : Geometry) (a b : ℕ) → Sane g (length bs) → Outside a b bs bs2 → Sane g (length bs2)
+sane-stays bs bs2 g a b s p = subst (Sane g) (sym p.0) s
+
+-- ---- The sector of hints
+
+pub kind-is32 : (b : Bool) (n : ℕ) → kind_by b n ≡ 32 → b ≡ true
+kind-is32 true n h = refl
+kind-is32 false n h = absurd (grind (h))
+
+-- Where the sector of hints of an open volume is.
+pub hints-place : (bs : List ℕ) (g : Geometry) → volume bs ≡ Ok g → g.kind ≡ 32
+  → (is32 (take 512 bs) ≡ true) × (f_sector (take 512 bs) ≡ g.sector) × (f_info (take 512 bs) ≡ le bs 48 2)
+    × (le bs 48 2 * g.sector + 512 ≤ g.fat_at) × (512 ≤ g.sector) × (512 ≤ length bs)
+hints-place bs g h k =
+  let h1 = peel _ _ _ g h in
+  let t : List ℕ = take 512 bs in
+  let c : checks t (length bs) ≡ Ok g = ok-of (checks t (length bs)) bs t g h1.1 in
+  let y = checks-say t (length bs) g c in
+  let i : is32 t ≡ true = kind-is32 (is32 t) (f_clusters t) (ap (λ v. v.kind) y.2 ∙ k) in
+  let es : f_sector t ≡ g.sector = ap (λ v. v.sector) y.2 in
+  let ei : f_info t ≡ le bs 48 2 =
+    rw i (le-ext t bs 48 48 2 (λ j l. get_or-take 512 bs (48 + j) 0 (omega l))) in
+  let z : f_info t * f_sector t + 512 ≤ g.fat_at = subst (λ x. f_info t * f_sector t + 512 ≤ x.fat_at) y.2 (hints-before t (y.0 i) y.1) in
+  (i, es, ei, rw (sym ei, sym es) z, rw (sym es) y.1, grind (h1.0))
+
+pub hints-stay : (bs new : List ℕ) (g : Geometry) (I : ℕ) → volume bs ≡ Ok g → g.kind ≡ 32 → I ≡ le bs 48 2 * g.sector
+  → 512 ≤ I → Outside (I + 488) (I + 496) bs new → volume new ≡ Ok g
+hints-stay bs new g I h k ei b p =
+  let H = hints-place bs g h k in
+  let h1 = peel _ _ _ g h in
+  let t : List ℕ = take 512 bs in
+  let e : take 512 new ≡ t = same-take (I + 488) (I + 496) bs new 0 512 p (omega b) in
+  let eI : f_info t * f_sector t ≡ I = rw (H.2, H.1) (sym ei) in
+  let same : (o : ℕ) → (o + 4 ≤ 488) ⊎ ((496 ≤ o) × (o + 4 ≤ 512)) → le (take 512 (drop I new)) o 4 ≡ le (take 512 (drop I bs)) o 4 =
+    λ o w. le-ext (take 512 (drop I new)) (take 512 (drop I bs)) o o 4 (λ j l.
+      let lo : o + j < 512 = elim w [ inl a ↦ omega (a, l) | inr a ↦ omega (a, l) ] in
+      get_or-take 512 (drop I new) (o + j) 0 lo ∙ get_or-drop I new (o + j) 0
+        ∙ p.1 (I + (o + j)) (elim w [ inl a ↦ inl (omega (a, l)) | inr a ↦ inr (omega (a, l)) ])
+        ∙ sym (get_or-take 512 (drop I bs) (o + j) 0 lo ∙ get_or-drop I bs (o + j) 0)) in
+  let ok : info_ok (take 512 (drop I new)) ≡ info_ok (take 512 (drop I bs)) =
+    rw (same 0 (inl omega), same 484 (inl omega), same 508 (inr (omega, omega))) refl in
+  let k2 : opened new t (checks t (length bs)) ≡ Ok g = again (checks t (length bs)) eI ok h1.1 in
+  rw (p.0, h1.0, e) k2
+  where
+    again : (r : Result Geometry Error) → f_info (take 512 bs) * f_sector (take 512 bs) ≡ I
+      → info_ok (take 512 (drop I new)) ≡ info_ok (take 512 (drop I bs))
+      → opened bs (take 512 bs) r ≡ Ok g → opened new (take 512 bs) r ≡ Ok g
+    again (Err e) q o z = z
+    again (Ok g2) q o z = rw (q, o) (rw (sym q) z)

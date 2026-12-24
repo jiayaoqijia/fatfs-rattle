@@ -1,0 +1,291 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Writes: bytes over bytes, and one entry of the table in each of its copies.
+
+use crate::table::{raw, read_le, top};
+use crate::{Device, Error, FileSystem, Geometry};
+
+ghost { from native.List use take };
+
+/// The bytes of `d`.
+#[total]
+pub fn copy(d: &[u8]) -> Vec<u8>
+    ensures { result ≡ d.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        out.push(d[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The first `n` bytes of `d`.
+#[total]
+pub fn copy_first(d: &[u8], n: usize) -> Vec<u8>
+    requires { n ≤ length d.now }
+    ensures { result ≡ take n d.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(d[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Writes `d` over the bytes of `data` from `off` on.
+#[total]
+pub fn overwrite(data: &mut Vec<u8>, off: usize, d: &[u8])
+    requires { off + length d.now ≤ length data.old }
+    ensures { data.new ≡ specs.patch data.old off d.now }
+{
+    let mut i = 0;
+    while i < d.len() {
+        data[off + i] = d[i];
+        i += 1;
+    }
+}
+
+/// The `n` bytes of `v`, the least significant first.
+#[total]
+fn to_le(v: u64, n: usize) -> Vec<u8>
+    ensures { result ≡ specs.to_le n v }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = v;
+    let mut left = n;
+    while left > 0 {
+        out.push((rest % 256) as u8);
+        rest = rest / 256;
+        left -= 1;
+    }
+    out
+}
+
+/// Two numbers, 4 bytes each.
+#[total]
+pub fn two_numbers(a: u64, b: u64) -> Vec<u8>
+    ensures { length result ≡ 8 }
+{
+    let mut out = to_le(a, 4);
+    let mut c = to_le(b, 4);
+    out.append(&mut c);
+    out
+}
+
+/// Where the entry of cluster `n` is in a copy of the table.
+#[total]
+fn place(g: &Geometry, n: u64) -> u64
+    requires { n < 2 ^ 32 }
+    ensures { result ≡ specs.place g.now n }
+{
+    if g.kind == 12 { n + n / 2 } else if g.kind == 16 { 2 * n } else { 4 * n }
+}
+
+/// How many bytes hold an entry.
+#[total]
+fn width(g: &Geometry) -> usize
+    ensures { result ≡ specs.width g.now }
+{
+    if g.kind == 12 { 2 } else if g.kind == 16 { 2 } else { 4 }
+}
+
+/// The number in the bytes of an entry, `old` before, once the entry of cluster `n` is `v`.
+#[total]
+fn merge(g: &Geometry, n: u64, old: u64, v: u64) -> u64
+    requires { (old < 2 ^ 32) × (v < 2 ^ 28) }
+    ensures { result ≡ specs.merge g.now n old v }
+{
+    if g.kind == 12 {
+        if n % 2 == 0 { old / 4096 * 4096 + v } else { old % 16 + v * 16 }
+    } else if g.kind == 16 {
+        v
+    } else {
+        old / 268435456 * 268435456 + v
+    }
+}
+
+/// Makes `v` the entry of cluster `n`, in every copy of the table that the volume keeps.
+#[total]
+pub fn store<D: Device>(dev: &mut D, g: &Geometry, n: u64, v: u64) -> Result<(), Error>
+    requires { specs.Sane g.now (length (D-Device.bytes dev.old)) }
+    requires fits { (n < 2 ^ 32) × specs.Fits g.now n × (v ≤ specs.top g.now) }
+    ensures {
+        (D-Device.faulty dev.new ≡ D-Device.faulty dev.old)
+        × specs.Stored (D-Device.bytes dev.old) (D-Device.log dev.old) (D-Device.faulty dev.old) g.now n v result
+            (D-Device.bytes dev.new) (D-Device.log dev.new)
+    }
+    ensures frame {
+        specs.Outside g.now.fat_at (g.now.fat_at + g.now.copies * g.now.copy_size) (D-Device.bytes dev.old) (D-Device.bytes dev.new)
+    }
+{
+    let p = place(g, n);
+    let w = width(g);
+    let mut c = 0;
+    while c < g.copies {
+        let o = g.fat_at + c * g.copy_size + p;
+        let old = match read_le(&*dev, o, w) {
+            Ok(x) => x,
+            Err(e) => return Err(e),
+        };
+        let b = to_le(merge(g, n, old, v), w);
+        match dev.write_at(o, &b) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        c += 1;
+    }
+    Ok(())
+}
+
+/// Makes `v` the entry of cluster `n` of the volume.
+#[total]
+pub fn set_entry<D: Device>(fs: &mut FileSystem<D>, n: u64, v: u64) -> Result<(), Error>
+    requires { (n < 2 ^ 32) × specs.Fits fs.old.1 n × (v ≤ specs.top fs.old.1) }
+    ensures {
+        (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0)
+        × specs.Stored (D-Device.bytes fs.old.0) (D-Device.log fs.old.0) (D-Device.faulty fs.old.0) fs.old.1 n v result
+            (D-Device.bytes fs.new.0) (D-Device.log fs.new.0)
+    }
+    ensures frame {
+        specs.Outside fs.old.1.fat_at (fs.old.1.fat_at + fs.old.1.copies * fs.old.1.copy_size)
+          (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    let g = fs.g;
+    let r = store(&mut fs.dev, &g, n, v);
+    fs.dev.size();
+    r
+}
+
+/// For proofs: what is true of every open volume. It gives the size of a cluster.
+#[total]
+pub fn opened<D: Device>(fs: &FileSystem<D>) -> u64
+    ensures { result ≡ fs.now.1.cluster }
+    ensures opened { specs.Opened (D-Device.bytes fs.now.0) fs.now.1 }
+{
+    fs.g.cluster
+}
+
+/// The first free cluster from `a` on, before `b`.
+#[total]
+fn first_free<D: Device>(fs: &FileSystem<D>, a: u64, b: u64) -> Result<Option<u64>, Error>
+    requires { (2 ≤ a) × (b ≤ fs.now.1.clusters + 2) }
+    ensures { specs.Found (D-Device.bytes fs.now.0) fs.now.1 (D-Device.faulty fs.now.0) a b result }
+{
+    opened(fs);
+    let mut c = a;
+    while c < b {
+        match raw(fs, c) {
+            Ok(v) => {
+                if v == 0 {
+                    return Ok(Some(c));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        c += 1;
+    }
+    Ok(None)
+}
+
+/// A free cluster, searched from `next` on and then from the start.
+#[total]
+fn find_free<D: Device>(fs: &FileSystem<D>) -> Result<Option<u64>, Error>
+    ensures { specs.Found (D-Device.bytes fs.now.0) fs.now.1 (D-Device.faulty fs.now.0) 2 (fs.now.1.clusters + 2) result }
+{
+    let end = fs.g.clusters + 2;
+    let from = if 2 <= fs.next && fs.next < end { fs.next } else { 2 };
+    match first_free(fs, from, end) {
+        Ok(None) => {}
+        r => return r,
+    }
+    first_free(fs, 2, from)
+}
+
+/// Takes a free cluster and makes it the end of a chain.
+#[total]
+pub fn take_free<D: Device>(fs: &mut FileSystem<D>) -> Result<u64, Error>
+    requires { specs.Roomy fs.old.1 }
+    ensures {
+        (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0)
+        × specs.Taken (D-Device.bytes fs.old.0) fs.old.1 (D-Device.faulty fs.old.0) result (D-Device.bytes fs.new.0)
+    }
+    ensures frame {
+        specs.Outside fs.old.1.fat_at (fs.old.1.fat_at + fs.old.1.copies * fs.old.1.copy_size)
+          (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    let m = match find_free(&*fs) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Err(Error::Full),
+        Err(e) => return Err(e),
+    };
+    let t = top(&fs.g);
+    match set_entry(fs, m, t) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    fs.next = m + 1;
+    Ok(m)
+}
+
+/// Takes a free cluster and links it after `last`, which ended its chain.
+#[total]
+pub fn link_new<D: Device>(fs: &mut FileSystem<D>, last: u64) -> Result<u64, Error>
+    requires { specs.Roomy fs.old.1 × (specs.in_volume fs.old.1 last ≡ true) }
+    ensures {
+        (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0)
+        × specs.Linked (D-Device.bytes fs.old.0) fs.old.1 (D-Device.faulty fs.old.0) last result (D-Device.bytes fs.new.0)
+    }
+    ensures frame {
+        specs.Outside fs.old.1.fat_at (fs.old.1.fat_at + fs.old.1.copies * fs.old.1.copy_size)
+          (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    opened(&*fs);
+    let m = match take_free(fs) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    match set_entry(fs, last, m) {
+        Ok(_) => Ok(m),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the table has an entry for every cluster.
+#[total]
+pub fn roomy<D: Device>(fs: &FileSystem<D>) -> bool
+    ensures { result ≡ true → specs.Roomy fs.now.1 }
+{
+    opened(fs);
+    let g = &fs.g;
+    place(g, g.clusters + 1) + width(g) as u64 <= g.copy_size
+}
+
+/// Writes `d` at `off` in cluster `c`.
+#[total]
+pub fn put<D: Device>(fs: &mut FileSystem<D>, c: u64, off: u64, d: &[u8]) -> Result<(), Error>
+    requires { (specs.in_volume fs.old.1 c ≡ true) × (off + length d.now ≤ fs.old.1.cluster) }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u
+          → D-Device.bytes fs.new.0 ≡ specs.put (D-Device.bytes fs.old.0) fs.old.1 c off d.now
+    }
+    ensures failed { (e : _) → result ≡ Err e → D-Device.faulty fs.old.0 ≡ true × (e ≡ types.Io) }
+    ensures frame {
+        specs.Outside (fs.old.1.data_at + (c - 2) * fs.old.1.cluster)
+          (fs.old.1.data_at + (c - 2) * fs.old.1.cluster + fs.old.1.cluster) (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    opened(&*fs);
+    let o = fs.g.data_at + (c - 2) * fs.g.cluster + off;
+    let r = fs.dev.write_at(o, d);
+    fs.dev.size();
+    r
+}

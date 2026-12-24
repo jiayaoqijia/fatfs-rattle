@@ -1,0 +1,673 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Changes of a directory, made in memory and checked there: the new bytes are read with `entries`, whose contract is
+//! the definition, and compared with the entries before. Only a change that does what it should is written.
+
+use crate::change::{part, zeros};
+use crate::dir::{checksum, entries, find, short_name, utf8, Entry};
+use crate::write::{copy, overwrite};
+use crate::Error;
+
+ghost { from native.List use drop, get_elem?, replicate, take };
+
+/// Whether two lists of bytes are the same.
+#[total]
+fn same_u8(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two lists of characters are the same.
+#[total]
+fn same_u32(a: &[u32], b: &[u32]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two entries are the same but for the first cluster and the size.
+#[total]
+fn alike(a: &Entry, b: &Entry) -> bool
+    ensures { result ≡ true → a.now ≡ record b.now { first = a.now.first; size = a.now.size } }
+{
+    a.attrs == b.attrs && a.at_index == b.at_index && a.from_index == b.from_index && same_u32(&a.name, &b.name)
+        && same_u8(&a.short, &b.short) && same_u32(&a.short_name, &b.short_name)
+}
+
+/// Whether two entries are the same.
+#[total]
+fn same(a: &Entry, b: &Entry) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a.first == b.first && a.size == b.size && alike(a, b)
+}
+
+/// Whether the `n` entries of `a` from `i` on are those of `b` from `j` on.
+#[total]
+fn same_run(a: &[Entry], i: usize, b: &[Entry], j: usize, n: usize) -> bool
+    requires { (i + n ≤ length a.now) × (j + n ≤ length b.now) }
+    ensures { result ≡ true → take n (drop i a.now) ≡ take n (drop j b.now) }
+{
+    let mut k = 0;
+    while k < n {
+        if !same(&a[i + k], &b[j + k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `b` is `a` with one more entry, at index `k`.
+#[total]
+fn one_more(a: &[Entry], b: &[Entry], k: usize) -> bool
+    ensures {
+        result ≡ true → (k ≤ length a.now) × (length b.now ≡ length a.now + 1)
+          × ((e : specs.Entry) → get_elem? b.now k ≡ Some e → b.now ≡ take k a.now ++ (e ∷ drop k a.now))
+    }
+{
+    if k > a.len() || b.len() == 0 || b.len() - 1 != a.len() {
+        return false;
+    }
+    if !same_run(b, 0, a, 0, k) {
+        return false;
+    }
+    same_run(b, k + 1, a, k, a.len() - k)
+}
+
+/// The index of the entry that stands at slot `i`, or the number of entries.
+#[total]
+fn index_of_slot(es: &[Entry], i: u64) -> usize
+    ensures { result ≤ length es.now }
+{
+    let mut k = 0;
+    while k < es.len() {
+        if es[k].at_index == i {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+// ---- Names
+
+/// The two bytes of `v`, the least significant first, at the end of `out`.
+#[total]
+fn push16(out: &mut Vec<u8>, v: u32)
+    ensures { length out.new ≡ length out.old + 2 }
+{
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+}
+
+/// `n` bytes `c` at the end of `out`.
+#[total]
+fn push_many(out: &mut Vec<u8>, c: u8, n: usize)
+    ensures { length out.new ≡ length out.old + n }
+    ensures { out.new ≡ out.old ++ replicate n c }
+{
+    let mut i = 0;
+    while i < n {
+        out.push(c);
+        i += 1;
+    }
+}
+
+/// Whether FAT allows the character in a long name.
+#[total]
+fn allowed(c: u32) -> bool {
+    !(c < 32 || c == 34 || c == 42 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 92 || c == 124 || c == 127)
+}
+
+/// How many bytes the UTF-8 character that starts with `c` has, 0 if none does.
+#[total]
+fn width(c: u32) -> usize
+    ensures { result ≤ 4 }
+{
+    if c < 128 {
+        1
+    } else if c < 194 {
+        0
+    } else if c < 224 {
+        2
+    } else if c < 240 {
+        3
+    } else if c < 245 {
+        4
+    } else {
+        0
+    }
+}
+
+/// The bits that the first byte of a UTF-8 character of `n` bytes gives.
+#[total]
+fn lead(c: u32, n: usize) -> u32
+    ensures { result < 256 }
+{
+    if n == 1 { c % 128 } else if n == 2 { c % 32 } else if n == 3 { c % 16 } else { c % 8 }
+}
+
+/// The UTF-16 units of a name in UTF-8, or none if it can't be a long name.
+#[total]
+fn units_of(name: &[u8]) -> Option<Vec<u32>>
+    ensures { (u : List ℕ) → result ≡ Some u → length u ≤ 255 }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i] as u32;
+        let n = width(c);
+        if n == 0 || name.len() - i < n {
+            return None;
+        }
+        let mut v = lead(c, n);
+        let mut j = 1;
+        while j < n {
+            let d = name[i + j] as u32;
+            if d / 64 != 2 {
+                return None;
+            }
+            v = v % 65536 * 64 + d % 64;
+            j += 1;
+        }
+        if !allowed(v) {
+            return None;
+        }
+        if v < 65536 {
+            out.push(v);
+        } else {
+            out.push(55296 + (v - 65536) / 1024 % 1024);
+            out.push(56320 + (v - 65536) % 1024);
+        }
+        if out.len() > 255 {
+            return None;
+        }
+        i += n;
+    }
+    let m = name.len();
+    if m == 0 || name[m - 1] == 46 || name[m - 1] == 32 {
+        return None;
+    }
+    if out.len() > 255 {
+        return None;
+    }
+    Some(out)
+}
+
+/// A byte of a short name for the byte `c` of a long one: a letter in upper case, `c` itself, or `_`.
+#[total]
+fn plain(c: u8) -> u8 {
+    if 97 <= c && c <= 122 {
+        return c - 32;
+    }
+    if (65 <= c && c <= 90) || (48 <= c && c <= 57) || c == 33 || (35 <= c && c <= 41) || c == 45 || c == 64 || c == 94
+        || c == 95 || c == 96 || c == 123 || c == 125 || c == 126
+    {
+        return c;
+    }
+    95
+}
+
+/// The index of the last dot that is not at the start, or the length.
+#[total]
+fn last_dot(name: &[u8]) -> usize
+    ensures { result ≤ length name.now }
+{
+    let mut i = name.len();
+    while i > 1 {
+        i -= 1;
+        if name[i] == 46 {
+            return i;
+        }
+    }
+    name.len()
+}
+
+/// Up to `most` bytes for a short name from `name[from..to]`, and whether that is the whole part unchanged but for its
+/// case.
+#[total]
+fn short_part(name: &[u8], from: usize, to: usize, most: usize) -> (Vec<u8>, bool)
+    requires { to ≤ length name.now }
+    ensures { length result.0 ≤ most }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut whole = true;
+    let mut i = from;
+    while i < to {
+        let c = name[i];
+        i += 1;
+        if c == 46 || c == 32 {
+            whole = false;
+            continue;
+        }
+        if out.len() >= most {
+            return (out, false);
+        }
+        let p = plain(c);
+        if p != c && !(97 <= c && c <= 122) {
+            whole = false;
+        }
+        out.push(p);
+    }
+    (out, whole)
+}
+
+/// The 11 bytes of a short name: `base` up to `keep` bytes, then `tail`, then spaces up to 8, and `ext` with spaces up
+/// to 3.
+#[total]
+fn eleven(base: &[u8], keep: usize, tail: &[u8], ext: &[u8]) -> Vec<u8>
+    ensures { length result ≡ 11 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        if i < keep && i < base.len() {
+            out.push(base[i]);
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < tail.len() && out.len() < 8 {
+        out.push(tail[j]);
+        j += 1;
+    }
+    let mut f: usize = 0;
+    while f < 8 {
+        if out.len() < 8 {
+            out.push(32);
+        }
+        f += 1;
+    }
+    let mut k = 0;
+    while k < 3 {
+        out.push(if k < ext.len() { ext[k] } else { 32 });
+        k += 1;
+    }
+    out
+}
+
+/// A digit of a number below 16.
+#[total]
+fn digit(v: u32) -> u8 {
+    if v % 16 < 10 { (48 + v % 16) as u8 } else { (55 + v % 16) as u8 }
+}
+
+/// A number that depends on every byte of the name.
+#[total]
+fn mixed(name: &[u8], seed: u32) -> u32
+    ensures { result < 65536 }
+{
+    let mut h: u32 = seed % 65536;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h * 31 + name[i] as u32) % 65536;
+        i += 1;
+    }
+    h
+}
+
+/// The end of the short name for try `t`: "~1" to "~4", then four digits that depend on the name, and "~1".
+#[total]
+fn tail_of(name: &[u8], t: u32) -> Vec<u8>
+    ensures { length result ≤ 6 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if t < 4 {
+        out.push(126);
+        out.push((49 + t) as u8);
+        return out;
+    }
+    let h = mixed(name, t);
+    out.push(digit(h / 4096));
+    out.push(digit(h / 256));
+    out.push(digit(h / 16));
+    out.push(digit(h));
+    out.push(126);
+    out.push(49);
+    out
+}
+
+/// Whether an entry has the short name `raw`, or another name that reads the same.
+#[total]
+fn taken(es: &[Entry], raw: &[u8]) -> bool
+    requires { length raw.now ≡ 11 }
+{
+    let shown = utf8(&short_name(raw, 0, false, false));
+    let mut i = 0;
+    while i < es.len() {
+        if same_u8(&es[i].short, raw) {
+            return true;
+        }
+        i += 1;
+    }
+    find(es, &shown).is_ok()
+}
+
+/// A short name for `name` that no entry has.
+#[total]
+fn short_for(es: &[Entry], name: &[u8]) -> Option<Vec<u8>>
+    ensures { (s : List ℕ) → result ≡ Some s → length s ≡ 11 }
+{
+    let dot = last_dot(name);
+    let (base, b_whole) = short_part(name, 0, dot, 8);
+    let (ext, e_whole) = short_part(name, if dot < name.len() { dot + 1 } else { dot }, name.len(), 3);
+    let none: Vec<u8> = Vec::new();
+    if b_whole && e_whole && base.len() > 0 {
+        let raw = eleven(&base, 8, &none, &ext);
+        if !taken(es, &raw) {
+            return Some(raw);
+        }
+    }
+    let mut t: u32 = 0;
+    while t < 1000 {
+        let tail = tail_of(name, t);
+        let raw = eleven(&base, 8 - tail.len(), &tail, &ext);
+        if !taken(es, &raw) {
+            return Some(raw);
+        }
+        t += 1;
+    }
+    None
+}
+
+// ---- The bytes of an entry
+
+/// The unit at index `i` of a long name's entries: the name's, then a 0, then 65535.
+#[total]
+fn unit_at(us: &[u32], i: usize) -> u32 {
+    if i < us.len() {
+        us[i]
+    } else if i == us.len() {
+        0
+    } else {
+        65535
+    }
+}
+
+/// `n` units from index `i` on.
+#[total]
+fn push_units(out: &mut Vec<u8>, us: &[u32], i: usize, n: usize)
+    requires { i + n ≤ 2 ^ 20 }
+    ensures { length out.new ≡ length out.old + 2 * n }
+{
+    let mut k = 0;
+    while k < n {
+        push16(out, unit_at(us, i + k));
+        k += 1;
+    }
+}
+
+/// The 32 bytes of the short entry.
+#[total]
+fn push_short(out: &mut Vec<u8>, raw: &[u8], attrs: u64, first: u64, size: u64)
+    requires { length raw.now ≡ 11 }
+    ensures { length out.new ≡ length out.old + 32 }
+{
+    let mut i = 0;
+    while i < 11 {
+        out.push(raw[i]);
+        i += 1;
+    }
+    out.push((attrs % 256) as u8);
+    push_many(out, 0, 4);
+    push16(out, 33);
+    push16(out, 33);
+    push16(out, (first / 65536 % 65536) as u32);
+    push16(out, 0);
+    push16(out, 33);
+    push16(out, (first % 65536) as u32);
+    push16(out, (size % 65536) as u32);
+    push16(out, (size / 65536 % 65536) as u32);
+}
+
+/// The entries for a name: those of the long name, the last part first, and the short one.
+#[total]
+fn slots(us: &[u32], raw: &[u8], attrs: u64, first: u64, size: u64) -> Vec<u8>
+    requires { (length us.now ≤ 255) × (length raw.now ≡ 11) }
+    ensures { (32 ≤ length result) × (length result ≤ 672) × (length result % 32 ≡ 0) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let sum = checksum(raw, 0) % 256;
+    let parts = (us.len() + 12) / 13;
+    let mut left = parts;
+    while left > 0 {
+        out.push((if left == parts { 64 + left } else { left }) as u8);
+        left -= 1;
+        push_units(&mut out, us, 13 * left, 5);
+        out.push(15);
+        out.push(0);
+        out.push(sum as u8);
+        push_units(&mut out, us, 13 * left + 5, 6);
+        push_many(&mut out, 0, 2);
+        push_units(&mut out, us, 13 * left + 11, 2);
+    }
+    push_short(&mut out, raw, attrs, first, size);
+    out
+}
+
+/// The entry "." (`n` is 1) or ".." (2) of a directory, which names the cluster `first`.
+#[total]
+pub fn dot_entry(n: usize, first: u64) -> Vec<u8>
+    ensures { length result ≡ 32 }
+{
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 11 {
+        raw.push(if i < n { 46 } else { 32 });
+        i += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    push_short(&mut out, &raw, 16, first, 0);
+    out
+}
+
+/// Where `n` entries can go: the first run of `n` that are deleted or past the end, and whether it passes the end.
+#[total]
+fn room_for(b: &[u8], n: usize) -> (usize, bool)
+    requires { (1 ≤ n) × (n ≤ 21) }
+    ensures { 32 * result.0 ≤ length b.now }
+{
+    let mut i = 0;
+    let mut start = 0;
+    while 32 * i + 32 <= b.len() {
+        let c = b[32 * i];
+        if c == 0 {
+            return (start, true);
+        }
+        i += 1;
+        if c != 229 {
+            start = i;
+        } else if i - start >= n {
+            return (start, false);
+        }
+    }
+    (start, true)
+}
+
+// ---- Plans
+
+/// A change of a directory: `grow` more clusters of zeros at its end, then `s` at entry `i`. `after` are the bytes that
+/// gives, and `k` is the index of the entry that it adds, drops or changes.
+#[derive(Drop)]
+pub struct Plan {
+    pub(crate) i: usize,
+    pub(crate) s: Vec<u8>,
+    pub(crate) grow: usize,
+    pub(crate) after: Vec<u8>,
+    pub(crate) k: usize,
+    pub(crate) at: u64,
+}
+
+/// `b` with `s` at entry `i`.
+#[total]
+fn with_slots(b: &[u8], i: usize, s: &[u8]) -> Vec<u8>
+    requires { 32 * i + length s.now ≤ length b.now }
+    ensures { result ≡ specs.patch b.now (32 * i) s.now }
+{
+    let mut out = copy(b);
+    overwrite(&mut out, 32 * i, s);
+    out
+}
+
+/// `b` with zeros after it, a cluster of `cl` bytes at a time, until it has `need` bytes; and how many clusters.
+#[total]
+fn grown(b: &[u8], cl: usize, need: usize) -> (Vec<u8>, usize)
+    requires { (1 ≤ cl) × (cl ≤ 2 ^ 20) }
+    ensures { result.0 ≡ b.now ++ replicate (result.1 * cl) 0 }
+    ensures enough { need ≤ length result.0 }
+    ensures none { need ≤ length b.now → result.1 ≡ 0 }
+{
+    let mut out = copy(b);
+    let mut n = 0;
+    while out.len() < need {
+        push_many(&mut out, 0, cl);
+        n += 1;
+    }
+    (out, n)
+}
+
+/// A plan to add an entry to the directory of bytes `b`.
+#[total]
+pub fn plan_add(b: &[u8], hi32: bool, cl: usize, can_grow: bool, name: &[u8], attrs: u64, first: u64, size: u64) -> Result<Plan, Error>
+    requires { (512 ≤ cl) × (cl ≤ 2 ^ 20) }
+    ensures {
+        (p : _) → result ≡ Ok p
+          → specs.Planned b.now hi32 name.now attrs first size p.i p.s (p.grow * cl) p.after p.k
+            × (can_grow ≡ false → p.grow ≡ 0)
+    }
+{
+    let es = entries(b, hi32);
+    if find(&es, name).is_ok() {
+        return Err(Error::Exists);
+    }
+    let us = match units_of(name) {
+        Some(us) => us,
+        None => return Err(Error::Name),
+    };
+    let raw = match short_for(&es, name) {
+        Some(raw) => raw,
+        None => return Err(Error::Name),
+    };
+    let mut s = slots(&us, &raw, attrs, first, size);
+    let n = s.len() / 32;
+    let (i, end) = room_for(b, n);
+    let need = 32 * i + s.len();
+    if !can_grow && b.len() < need {
+        return Err(Error::RootFull);
+    }
+    let (full, grow) = grown(b, cl, need);
+    if end && full.len() - need >= 32 {
+        push_many(&mut s, 0, 32);
+    }
+    let after = with_slots(&full, i, &s);
+    let es2 = entries(&after, hi32);
+    let at = (i + n - 1) as u64;
+    let k = index_of_slot(&es2, at);
+    if !one_more(&es, &es2, k) {
+        return Err(Error::Name);
+    }
+    let e = &es2[k];
+    if !(same_u8(&e.name(), name) && e.attrs == attrs && e.first == first && e.size == size) {
+        return Err(Error::Name);
+    }
+    Ok(Plan { i, s, grow, after, k, at })
+}
+
+/// A plan to drop the entry at slot `at` of the directory of bytes `b`.
+#[total]
+pub fn plan_drop(b: &[u8], hi32: bool, at: u64) -> Result<Plan, Error>
+    ensures {
+        (p : _) → result ≡ Ok p → specs.PlannedDrop b.now hi32 p.k p.i p.s p.after × (p.grow ≡ 0)
+          × ((e : specs.Entry) → get_elem? (specs.entries b.now hi32) p.k ≡ Some e → e.at_index ≡ at)
+    }
+{
+    let es = entries(b, hi32);
+    let k = index_of_slot(&es, at);
+    if k >= es.len() || es[k].at_index != at {
+        return Err(Error::NotFound);
+    }
+    let from = es[k].from_index;
+    if from > at || at >= (b.len() / 32) as u64 {
+        return Err(Error::NotFound);
+    }
+    let i = from as usize;
+    let n = (at - from) as usize + 1;
+    let mut s = part(b, 32 * i, 32 * n);
+    let mut j = 0;
+    while j < n {
+        s[32 * j] = 229;
+        j += 1;
+    }
+    let after = with_slots(b, i, &s);
+    let es2 = entries(&after, hi32);
+    if !one_more(&es2, &es, k) {
+        return Err(Error::NotFound);
+    }
+    Ok(Plan { i, s, grow: 0, after, k, at })
+}
+
+/// A plan to give the entry at slot `at` of the directory of bytes `b` another first cluster and size.
+#[total]
+pub fn plan_size(b: &[u8], hi32: bool, at: u64, first: u64, size: u64) -> Result<Plan, Error>
+    ensures {
+        (p : _) → result ≡ Ok p → specs.PlannedSize b.now hi32 p.k first size p.i p.s p.after × (p.grow ≡ 0)
+          × ((e : specs.Entry) → get_elem? (specs.entries b.now hi32) p.k ≡ Some e → e.at_index ≡ at)
+    }
+{
+    let es = entries(b, hi32);
+    let k = index_of_slot(&es, at);
+    if k >= es.len() || es[k].at_index != at || at >= (b.len() / 32) as u64 {
+        return Err(Error::NotFound);
+    }
+    let i = at as usize;
+    let mut s = part(b, 32 * i, 32);
+    if hi32 {
+        s[20] = (first / 65536 % 256) as u8;
+        s[21] = (first / 16777216 % 256) as u8;
+    }
+    s[26] = (first % 256) as u8;
+    s[27] = (first / 256 % 256) as u8;
+    s[28] = (size % 256) as u8;
+    s[29] = (size / 256 % 256) as u8;
+    s[30] = (size / 65536 % 256) as u8;
+    s[31] = (size / 16777216 % 256) as u8;
+    if s.len() > b.len() - 32 * i {
+        return Err(Error::NotFound);
+    }
+    let after = with_slots(b, i, &s);
+    let es2 = entries(&after, hi32);
+    if es2.len() != es.len() {
+        return Err(Error::NotFound);
+    }
+    if !same_run(&es2, 0, &es, 0, k) || !same_run(&es2, k + 1, &es, k + 1, es.len() - k - 1) {
+        return Err(Error::NotFound);
+    }
+    let e = &es2[k];
+    if !(alike(e, &es[k]) && e.first == first && e.size == size) {
+        return Err(Error::TooBig);
+    }
+    Ok(Plan { i, s, grow: 0, after, k, at })
+}

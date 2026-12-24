@@ -11,6 +11,7 @@ use crate::{Device, Error, FileSystem, Geometry};
 pub fn read_le<D: Device>(dev: &D, off: u64, n: usize) -> Result<u64, Error>
     requires { (n ≤ 4) × (off < 2 ^ 60) }
     ensures { specs.Got (D-Device.faulty dev.now) result (Ok (specs.le (D-Device.bytes dev.now) off n)) }
+    ensures small { (v : ℕ) → result ≡ Ok v → v < 256 ^ n }
 {
     let size = dev.size();
     let mut t = [0u8; 4];

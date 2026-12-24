@@ -1,0 +1,609 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Changes of a directory on the device.
+
+use crate::change::{dir_put, free_list, grow_dir, in_region, zeros};
+use crate::dir::{entries, find_at, is_dot, only_dots, Entry};
+use crate::edit::{dot_entry, plan_add, plan_drop, plan_size, Plan};
+use crate::file::{at_end, start, File};
+use crate::read::{dir_bytes, dir_entries, parts, walk};
+use crate::table::{chain, free_clusters, read_le, top};
+use crate::write::{two_numbers, opened, overwrite, put, roomy, set_entry, take_free};
+use crate::{Device, Error, FileSystem};
+use std::marker::Model;
+
+ghost { from native.List use replicate, take };
+
+/// Grows the directory at `d` by `n` clusters of zeros.
+#[total]
+fn grow_by<D: Device>(fs: &mut FileSystem<D>, d: u64, n: usize) -> Result<(), Error>
+    requires { (b : List ℕ) × (specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b) }
+    requires room { specs.Roomy fs.old.1 }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) (b : List ℕ) → result ≡ Ok u → specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b
+          → specs.dir_at (D-Device.bytes fs.new.0) fs.old.1 d ≡ Ok (b ++ replicate (n * fs.old.1.cluster) 0)
+    }
+    ensures failed { (e : _) → result ≡ Err e → n ≡ 0 → ⊥ }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+    ensures kept {
+        (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+    }
+{
+    let mut j = 0;
+    while j < n {
+        opened(&*fs);
+        match grow_dir(fs, d) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+/// Carries out a plan for the directory at `d`.
+#[total]
+fn apply<D: Device>(fs: &mut FileSystem<D>, d: u64, p: &Plan) -> Result<(), Error>
+    requires {
+        (b : List ℕ) × (specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b)
+          × (32 * p.now.i + length p.now.s ≤ length b + p.now.grow * fs.old.1.cluster)
+    }
+    requires room { specs.Roomy fs.old.1 }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) (b : List ℕ) → result ≡ Ok u → specs.dir_at (D-Device.bytes fs.old.0) fs.old.1 d ≡ Ok b
+          → specs.dir_at (D-Device.bytes fs.new.0) fs.old.1 d
+            ≡ Ok (specs.patch (b ++ replicate (p.now.grow * fs.old.1.cluster) 0) (32 * p.now.i) p.now.s)
+    }
+    ensures failed { (e : _) → result ≡ Err e → p.now.grow ≡ 0 → D-Device.faulty fs.old.0 ≡ true }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+    ensures kept {
+        (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+    }
+{
+    opened(&*fs);
+    match grow_by(fs, d, p.grow) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    opened(&*fs);
+    dir_put(fs, d, 32 * p.i as u64, &p.s)
+}
+
+/// Adds an entry to the directory at `d`, and gives its slot.
+#[total]
+pub fn add<D: Device>(fs: &mut FileSystem<D>, d: u64, name: &[u8], attrs: u64, first: u64, size: u64) -> Result<u64, Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (at : _) → result ≡ Ok at → specs.AddedIn (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d name.now attrs first size
+    }
+    ensures kept {
+        (at : _) → result ≡ Ok at → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+    }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+{
+    opened(&*fs);
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let b = match dir_bytes(&*fs, d) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    let can_grow = !in_region(&*fs, d);
+    let p = match plan_add(&b, fs.g.kind == 32, fs.g.cluster as usize, can_grow, name, attrs, first, size) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    match apply(fs, d, &p) {
+        Ok(_) => Ok(p.at),
+        Err(e) => Err(e),
+    }
+}
+
+/// Drops the entry at slot `at` of the directory at `d`.
+#[total]
+pub fn drop_slot<D: Device>(fs: &mut FileSystem<D>, d: u64, at: u64) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done { (u : _) → result ≡ Ok u → specs.DroppedIn (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d at }
+    ensures kept {
+        (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+    }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+{
+    opened(&*fs);
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let b = match dir_bytes(&*fs, d) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    let p = match plan_drop(&b, fs.g.kind == 32, at) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    apply(fs, d, &p)
+}
+
+/// Gives the entry at slot `at` of the directory at `d` another first cluster and size.
+#[total]
+pub fn resize<D: Device>(fs: &mut FileSystem<D>, d: u64, at: u64, first: u64, size: u64) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u → specs.ResizedIn (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d at first size
+    }
+    ensures kept {
+        (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d
+    }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d }
+{
+    opened(&*fs);
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let b = match dir_bytes(&*fs, d) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    let p = match plan_size(&b, fs.g.kind == 32, at, first, size) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    apply(fs, d, &p)
+}
+
+/// The directory that all parts of a path but the last lead to, and the last part.
+#[total]
+fn split<D: Device>(fs: &FileSystem<D>, d: u64, path: &[u8]) -> Result<(u64, Vec<u8>), Error>
+    ensures { specs.Got (D-Device.faulty fs.now.0) result (specs.split (D-Device.bytes fs.now.0) fs.now.1 d path.now) }
+{
+    let mut ps = parts(path);
+    let n = ps.len();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    let d2 = match walk(fs, d, &ps, n - 1) {
+        Ok(d2) => d2,
+        Err(e) => return Err(e),
+    };
+    match ps.pop() {
+        Some(name) => Ok((d2, name)),
+        None => Err(Error::NotFound),
+    }
+}
+
+/// A file open for reading and writing: the file, and where its entry is.
+#[derive(Drop)]
+pub struct Handle {
+    pub(crate) dir: u64,
+    pub(crate) at: u64,
+    pub(crate) file: File,
+}
+
+impl Model for Handle {
+    ghost Value = { specs.Handle };
+    ghost Handle = { λ dir at file. record { dir = dir; at = at; file = file } };
+}
+
+/// Makes an empty file at a path from the directory at `d`.
+#[total]
+pub fn create_file<D: Device>(fs: &mut FileSystem<D>, d: u64, path: &[u8]) -> Result<Handle, Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures fresh { (h : _) → result ≡ Ok h → specs.Fresh h }
+    ensures done { (h : _) → result ≡ Ok h → specs.Created (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d path.now h }
+{
+    let (d2, name) = match split(&*fs, d, path) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    match add(fs, d2, &name, 32, 0, 0) {
+        Ok(at) => Ok(Handle { dir: d2, at, file: start(0, 0) }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens the file at a path from the directory at `d`.
+#[total]
+pub fn open<D: Device>(fs: &FileSystem<D>, d: u64, path: &[u8]) -> Result<Handle, Error>
+    ensures fresh { (h : _) → result ≡ Ok h → specs.Fresh h }
+    ensures done { (h : _) → result ≡ Ok h → specs.OpenedAt (D-Device.bytes fs.now.0) fs.now.1 d path.now h }
+{
+    let (d2, name) = match split(fs, d, path) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let es = match dir_entries(fs, d2) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    match find_at(&es, &name) {
+        Ok((a, first, size, at)) => {
+            if a / 16 % 2 == 1 {
+                return Err(Error::IsDir);
+            }
+            Ok(Handle { dir: d2, at, file: start(first, size) })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The clusters of the file or directory that starts at `first`, none if that is 0.
+#[total]
+fn clusters_of<D: Device>(fs: &FileSystem<D>, first: u64) -> Result<Vec<u32>, Error>
+    ensures { (cs : List ℕ) → result ≡ Ok cs → specs.Held (D-Device.bytes fs.now.0) fs.now.1 first cs }
+{
+    if first == 0 {
+        return Ok(Vec::new());
+    }
+    chain(fs, first)
+}
+
+/// Ends the file at its position: the entry first, then the table.
+#[total]
+pub fn truncate<D: Device>(fs: &mut FileSystem<D>, h: &mut Handle) -> Result<(), Error>
+    requires { h.old.file.pos ≤ h.old.file.size }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures fresh { (u : _) → result ≡ Ok u → specs.Fresh h.new }
+    ensures done { (u : _) → result ≡ Ok u → specs.Cut (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 h.old h.new }
+{
+    let pos = h.file.position();
+    if pos >= h.file.len() {
+        h.file.forget();
+        return Ok(());
+    }
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let cs = match clusters_of(&*fs, h.file.first()) {
+        Ok(cs) => cs,
+        Err(e) => return Err(e),
+    };
+    let cl = opened(&*fs);
+    let keep = pos / cl + if pos % cl == 0 { 0 } else { 1 };
+    if keep > cs.len() as u64 {
+        return Err(Error::Short(h.file.first()));
+    }
+    let k = keep as usize;
+    let first = if k == 0 { 0 } else { h.file.first() };
+    match resize(fs, h.dir, h.at, first, pos) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    opened(&*fs);
+    h.file = at_end(first, pos);
+    if k > 0 {
+        let t = top(&fs.g);
+        match set_entry(fs, cs[k - 1] as u64, t) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    free_list(fs, &cs, k)
+}
+
+/// Writes the file's first cluster and size to its entry.
+#[total]
+pub fn save<D: Device>(fs: &mut FileSystem<D>, h: &mut Handle) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done {
+        (u : _) → result ≡ Ok u → specs.ResizedIn (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 h.old.dir h.old.at
+          h.old.file.first h.old.file.size
+    }
+    ensures kept {
+        (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 h.old.dir
+          × specs.Extended (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 h.old.dir
+    }
+    ensures elsewhere { specs.Elsewhere (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 h.old.dir }
+    ensures same { h.new ≡ record h.old { file = record h.old.file { known = false } } }
+{
+    let first = h.file.first();
+    let size = h.file.len();
+    h.file.forget();
+    resize(fs, h.dir, h.at, first, size)
+}
+
+impl Handle {
+    /// The position.
+    #[total]
+    pub fn position(&self) -> u64
+        ensures { result ≡ self.now.file.pos }
+    {
+        self.file.position()
+    }
+
+    /// The size in bytes.
+    #[total]
+    pub fn len(&self) -> u64
+        ensures { result ≡ self.now.file.size }
+    {
+        self.file.len()
+    }
+
+    /// Moves to `pos`, or to the end if `pos` is past it, and gives the new position.
+    #[total]
+    pub fn seek(&mut self, pos: u64) -> u64
+        ensures { result ≡ min pos self.old.file.size }
+        ensures moved { self.new ≡ record self.old { file = record self.old.file { pos = min pos self.old.file.size } } }
+    {
+        self.file.seek(pos)
+    }
+
+    /// Forgets the cluster that the file keeps, for when the volume was changed other than through this handle.
+    #[total]
+    pub fn forget(&mut self)
+        ensures { self.new ≡ record self.old { file = record self.old.file { known = false } } }
+    {
+        self.file.forget();
+    }
+}
+
+/// Removes the file or the empty directory at a path from the directory at `d`: the entry first, then its clusters.
+#[total]
+pub fn remove<D: Device>(fs: &mut FileSystem<D>, d: u64, path: &[u8]) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done { (u : _) → result ≡ Ok u → specs.Removed (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d path.now }
+{
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let (d2, name) = match split(&*fs, d, path) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let es = match dir_entries(&*fs, d2) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    let (a, first, _, at) = match find_at(&es, &name) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if a / 16 % 2 == 1 {
+        if first == 0 {
+            return Err(Error::Chain(0));
+        }
+        let inner = match dir_entries(&*fs, first) {
+            Ok(es) => es,
+            Err(e) => return Err(e),
+        };
+        if !only_dots(&inner) {
+            return Err(Error::NotEmpty);
+        }
+    }
+    let cs = match clusters_of(&*fs, first) {
+        Ok(cs) => cs,
+        Err(e) => return Err(e),
+    };
+    match drop_slot(fs, d2, at) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    free_list(fs, &cs, 0)
+}
+
+/// The first cluster of a new directory: "." and "..", and zeros after them.
+#[total]
+fn dots(first: u64, parent: u64, cl: usize, hi32: bool) -> Option<Vec<u8>>
+    requires { 64 ≤ cl }
+    ensures {
+        (b : List ℕ) → result ≡ Some b → (length b ≡ cl) × specs.Dotted (specs.entries b hi32) first parent
+    }
+{
+    let mut out = zeros(cl);
+    let one = dot_entry(1, first);
+    let two = dot_entry(2, parent);
+    overwrite(&mut out, 0, &one);
+    overwrite(&mut out, 32, &two);
+    let es = entries(&out, hi32);
+    if es.len() != 2 {
+        return None;
+    }
+    let a = &es[0];
+    let b = &es[1];
+    if !(is_dot(a) && is_dot(b) && a.short_name.len() == 1 && b.short_name.len() == 2 && a.first == first && b.first == parent) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Makes an empty directory at a path from the directory at `d`.
+#[total]
+pub fn create_dir<D: Device>(fs: &mut FileSystem<D>, d: u64, path: &[u8]) -> Result<u64, Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done { (m : _) → result ≡ Ok m → specs.CreatedDir (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d path.now m }
+{
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    let (d2, name) = match split(&*fs, d, path) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let es = match dir_entries(&*fs, d2) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    if find_at(&es, &name).is_ok() {
+        return Err(Error::Exists);
+    }
+    let m = match take_free(fs) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let cl = opened(&*fs);
+    let b = match dots(m, d2, cl as usize, fs.g.kind == 32) {
+        Some(b) => b,
+        None => return Err(Error::NotDir),
+    };
+    match put(fs, m, 0, &b) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    match add(fs, d2, &name, 16, m, 0) {
+        Ok(_) => Ok(m),
+        Err(e) => {
+            opened(&*fs);
+            match set_entry(fs, m, 0) {
+                Ok(_) => Err(e),
+                Err(e2) => Err(e2),
+            }
+        }
+    }
+}
+
+/// The directory that ".." names in a directory's entries, 0 for the root or if there is none.
+#[total]
+fn parent_of(es: &[Entry]) -> u64 {
+    let mut i = 0;
+    while i < es.len() {
+        if is_dot(&es[i]) && es[i].short_name.len() == 2 {
+            return es[i].first;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Whether the directory at `d` is the one at `first`, or lies in it.
+#[total]
+fn lies_in<D: Device>(fs: &FileSystem<D>, d: u64, first: u64) -> Result<bool, Error> {
+    let mut cur = d;
+    let mut fuel = fs.g.clusters;
+    while fuel > 0 {
+        if cur == first {
+            return Ok(true);
+        }
+        if cur == 0 {
+            return Ok(false);
+        }
+        let es = match dir_entries(fs, cur) {
+            Ok(es) => es,
+            Err(e) => return Err(e),
+        };
+        cur = parent_of(&es);
+        fuel -= 1;
+    }
+    Err(Error::Loop(d))
+}
+
+/// The slot of ".." in a directory's entries.
+#[total]
+fn dotdot_slot(es: &[Entry]) -> Option<u64> {
+    let mut i = 0;
+    while i < es.len() {
+        if is_dot(&es[i]) && es[i].short_name.len() == 2 {
+            return Some(es[i].at_index);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Gives the file or directory at a path from `d` the path `to` from `d3`: the new entry first, then the old one goes.
+#[total]
+pub fn rename<D: Device>(fs: &mut FileSystem<D>, d: u64, path: &[u8], d3: u64, to: &[u8]) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures done { (u : _) → result ≡ Ok u → specs.Renamed (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 d path.now d3 to.now }
+{
+    let (d2, name) = match split(&*fs, d, path) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let (d4, name2) = match split(&*fs, d3, to) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let es = match dir_entries(&*fs, d2) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    let (a, first, size, at) = match find_at(&es, &name) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let moved = a / 16 % 2 == 1 && d2 != d4;
+    if a / 16 % 2 == 1 {
+        match lies_in(&*fs, d4, first) {
+            Ok(false) => {}
+            Ok(true) => return Err(Error::IntoItself),
+            Err(e) => return Err(e),
+        }
+    }
+    match add(fs, d4, &name2, a, first, size) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    match drop_slot(fs, d2, at) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    if !moved {
+        return Ok(());
+    }
+    let inner = match dir_entries(&*fs, first) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    match dotdot_slot(&inner) {
+        Some(slot) => resize(fs, first, slot, d4, 0),
+        None => Ok(()),
+    }
+}
+
+/// Writes the number of free clusters and where to look for the next one to the sector of hints that FAT32 has.
+#[total]
+fn hints<D: Device>(fs: &mut FileSystem<D>) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures kept { specs.HintsOnly (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 }
+{
+    if fs.g.kind != 32 {
+        return Ok(());
+    }
+    let free = match free_clusters(&*fs) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    let info = match read_le(&fs.dev, 48, 2) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    if info == 0 {
+        return Ok(());
+    }
+    let b = two_numbers(free, fs.next);
+    let o = info * fs.g.sector + 488;
+    let r = fs.dev.write_at(o, &b);
+    fs.dev.size();
+    r
+}
+
+/// Makes every write so far durable.
+#[total]
+fn sync<D: Device>(fs: &mut FileSystem<D>) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures kept { D-Device.bytes fs.new.0 ≡ D-Device.bytes fs.old.0 }
+{
+    let r = fs.dev.sync();
+    fs.dev.size();
+    r
+}
+
+/// Writes the hints of FAT32, and makes every write so far durable.
+#[total]
+pub fn flush<D: Device>(fs: &mut FileSystem<D>) -> Result<(), Error>
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures kept { specs.HintsOnly (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 }
+{
+    match hints(fs) {
+        Ok(_) => sync(fs),
+        Err(e) => Err(e),
+    }
+}
