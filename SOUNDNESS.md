@@ -57,8 +57,13 @@ what all other clusters in use keep. They ask that the file and its directory sh
 volume. The contracts don't check it, so on a damaged volume where two files share a cluster, a change of one can
 change the other.
 
+**The mount answers any request.** Every function of [`mount/src`](mount/src) but `main` is total, for any bytes that
+come from the kernel's side, and calls the library only as the contracts require. No clause says that an answer is the
+right one: the protocol has no definition here. `FileDevice` keeps a copy of the disk in memory, and the contracts are
+about that copy. That the disk holds the same is the operating system's part.
+
 **Every program that Bazel builds here has no undefined behaviour, whatever its input.** Those are the ones in
-`example`, `tests/vector_test`, `tests/write_test` and `bench`. None reads or writes out of bounds, or uses freed or uninitialised memory.
+`example`, `mount`, `tests/vector_test`, `tests/write_test` and `bench`. None reads or writes out of bounds, or uses freed or uninitialised memory.
 
 - The proof covers a program with every crate below it, and with Rattle's standard library.
 - It reaches down to the x86-64 executable.
@@ -76,6 +81,7 @@ A program of yours that uses the library needs its own build, and gets its own p
 | Does a good volume, as `Good` says, stay good? | Each change says what it does to the table and to each directory's entries, but no theorem says it of `Good` as a whole. `fsck.fat` found nothing in any volume that the tests wrote |
 | Does every other path keep its place in `tree`? | The clusters of all others keep their entries and data, which is what `tree` is made from. The step to the whole tree is tested |
 | Is a change made whenever it could be? | An error is allowed. In 72 random scripts, the same changes were refused here and by Linux |
+| Does the mount behave as a file system should? | The same work on it and on Linux's vfat driver gave the same answers, trees and bytes |
 | Is a short name what Linux would choose? | No. It is only checked that no other entry has it |
 | Is it fast? | [Benchmarks](README.md#benchmarks) and timings of n, 2n and 4n; nothing is proved |
 | Can a program run out of memory or stack? | Nothing. Either one ends the program, and the theorem allows that |
@@ -97,6 +103,7 @@ contracts. The `Device` trait keeps a ghost history of its writes and syncs, so 
   is known to compile some programs wrongly. Such a program still gets its proof, but of something other than what the
   source says. The tests run a program that was proved, so they would show a wrong result.
 - **The definitions**: what that form means, the logic, and the contracts of the standard library.
+- **The operating system**, for a `FileDevice`: that its calls return, and that the disk holds what was written to it.
 - **The machine model**: an x86-64-v3 processor and Linux, as Rattle describes them.
 - **The build**: Rattle's own executable, Bazel and its caches.
 

@@ -47,6 +47,8 @@ done
 if [ "$left" -eq 0 ] && command -v fsck.fat > /dev/null; then
     tests/images/changes.sh bazel-bin/tests/write_test/write_test "$out/changes" 1
     tests/images/full.sh bazel-bin/tests/write_test/write_test "$out/full"
+    # The same through a mount, if this machine lets us have one.
+    if [ -c /dev/fuse ] && command -v git cpio > /dev/null; then tests/images/mounted.sh "$out/mounted" 1 < /dev/null; fi
 fi
 
 if [ "$left" -gt 0 ]; then

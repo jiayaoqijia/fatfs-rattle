@@ -11,7 +11,7 @@ from RattleGenerated.Prelude use
     Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌,
     ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.fatfs.crate.needs use
-    boot-check-returns-clause-sane-goal, impl-Device-for-MemDevice-size-returns-goal, write-overwrite-loop-i-init-goal, write-overwrite-loop-i-preserved-goal,
+    boot-check-returns-clause-sane-goal, impl-Device-for-MemDevice-size-returns-goal, disk-impl-Device-for-FileDevice-size-returns-goal, write-overwrite-loop-i-init-goal, write-overwrite-loop-i-preserved-goal,
     write-to_le-loop-left-preserved-goal, write-to_le-returns-goal, write-store-loop-c-init-goal,
     write-store-returns-in-Err-clause-frame-goal, write-store-merge-requires-goal, write-store-write_at-requires-goal,
     write-store-returns-in-Err-2-clause-frame-goal, write-store-loop-c-preserved-goal, write-store-returns-clause-frame-goal,
@@ -24,7 +24,7 @@ from Rattle.fatfs.specs.Lemmas.Writes use
     roomy-fits, copies-outside, entry-length, kind-cases, merge-small, outside-refl, outside-trans, outside-wider, patch-after, patch-before,
     patch-in, patch-length, patch-outside, sane-stays, slot-in, to_le-length, volume-stays
 from Rattle.fatfs.specs.Table use top
-from Rattle.fatfs.specs.Write use Fits, Outside, Taken, Wrote, entry_data, patch, set_copies, set_events, slot_at, to_le, width
+from Rattle.fatfs.specs.Write use Fits, Outside, Taken, Wrote, entry_data, patch, set_copies, slot_at, to_le, width
 from Rattle.fatfs.types use Error, Event, Io, Write
 from native.List use ext_get_or, get_elem?, get_elem?-eq-get_or, get_or-eq_default, get_or, get_or-set-ne, get_or-set_same, get_or-take, lengths, set, take-suc
 from native.Nat use mul-le-mul_right
@@ -126,10 +126,6 @@ pub copies-none : (bs : List ℕ) (g : Geometry) (n v : ℕ) → set_copies bs g
 unfolding set_copies
 copies-none bs g n v = refl
 
-pub events-none : (bs : List ℕ) (g : Geometry) (n v : ℕ) → set_events bs g n v 0 ≡ []
-unfolding set_events
-events-none bs g n v = refl
-
 pub copies-more : (bs : List ℕ) (g : Geometry) (n v c : ℕ)
   → set_copies bs g n v (c + 1)
     ≡ patch (set_copies bs g n v c) (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c))
@@ -138,15 +134,6 @@ copies-more bs g n v c = let e : c + 1 ≡ suc c = omega in ap (λ k. set_copies
     one : set_copies bs g n v (suc c)
       ≡ patch (set_copies bs g n v c) (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c))
     one = unfold set_copies in refl
-
-pub events-more : (bs : List ℕ) (g : Geometry) (n v c : ℕ)
-  → set_events bs g n v (c + 1)
-    ≡ set_events bs g n v c ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
-events-more bs g n v c = let e : c + 1 ≡ suc c = omega in ap (λ k. set_events bs g n v k) e ∙ one
-  where
-    one : set_events bs g n v (suc c)
-      ≡ set_events bs g n v c ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
-    one = unfold set_events in refl
 
 -- What the first copies leave, seen from the whole table.
 pub within : (bs : List ℕ) (g : Geometry) (n v c : ℕ) → Sane g (length bs) → Fits g n → c ≤ g.copies
@@ -169,7 +156,7 @@ write-store-loop-c-init generics known =
   let l : List Event = generics.D-Device.log known.args.dev.old in
   let g : Geometry = known.args.g.now in
   ( omega, refl, sym (copies-none bs g known.args.n known.args.v)
-  , sym (ap (λ x. l ++ x) (events-none bs g known.args.n known.args.v) ∙ append-nil l) )
+  , ([], sym (append-nil l)) )
 
 pub write-store-returns-in-Err-clause-frame {𝓁} : write-store-returns-in-Err-clause-frame-goal {𝓁}
 write-store-returns-in-Err-clause-frame generics known =
@@ -265,9 +252,12 @@ write-store-loop-c-preserved generics known =
   let ec : known.c.result ≡ c + 1 = known.c.is in
   let yb : y ≡ set_copies bs g n v known.c.result =
     W.0 ∙ rw (I.2, o, d) refl ∙ sym (copies-more bs g n v c) ∙ ap (λ k. set_copies bs g n v k) (sym ec) in
-  let yl : generics.D-Device.log known.borrow-write_at.new ≡ l ++ set_events bs g n v known.c.result =
-    W.1 ∙ rw (I.3, o, d) (append_assoc l (set_events bs g n v c) (Write (slot_at g n c) (entry_data S g n v (slot_at g n c)) ∷ []))
-      ∙ ap (λ k. l ++ k) (sym (events-more bs g n v c) ∙ ap (λ k. set_events bs g n v k) (sym ec)) in
+  let l2 : List Event = generics.D-Device.log known.borrow-write_at.new in
+  let ev : Event = Write known.o.result known.deref.result.now in
+  let yl : (es : List Event) × (l2 ≡ l ++ es) =
+    elim W.1 [
+      inl q ↦ (I.3.0 ++ (ev ∷ []), q ∙ ap (λ v. v ++ (ev ∷ [])) I.3.1 ∙ append_assoc l I.3.0 (ev ∷ []))
+    | inr q ↦ (I.3.0, q ∙ I.3.1) ] in
   (omega (lc, ec), known.write_at.ensures.value.0 ∙ I.1, yb, yl)
 
 pub write-set_entry-invariant_of-fs {𝓁} : write-set_entry-invariant_of-fs-goal {𝓁}
@@ -286,6 +276,17 @@ write-set_entry-invariant_of-fs generics known =
 
 pub impl-Device-for-MemDevice-size-returns {𝓁} : impl-Device-for-MemDevice-size-returns-goal {𝓁}
 impl-Device-for-MemDevice-size-returns known =
+  let d : List ℕ = known.args.self.now.data in
+  record {
+    value = known.len.ensures.value;
+    small = λ i.
+      let c : (i < length d) ⊎ (length d ≤ i) = omega in
+      elim c [
+        inl l ↦ known.ranges.self-data-facts.1 i (at d i) (get_elem?-eq-get_or d 0 l)
+      | inr l ↦ rw (get_or-eq_default d 0 l) omega ] }
+
+pub disk-impl-Device-for-FileDevice-size-returns {𝓁} : disk-impl-Device-for-FileDevice-size-returns-goal {𝓁}
+disk-impl-Device-for-FileDevice-size-returns generics known =
   let d : List ℕ = known.args.self.now.data in
   record {
     value = known.len.ensures.value;

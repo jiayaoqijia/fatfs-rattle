@@ -1,0 +1,91 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.mount.crate.given use
+    wire-num-given, wire-name_at-given, wire-put-given, wire-put_all-given, server-hidden_name-given,
+    server-impl-Server-D-node_of-given, server-impl-Server-D-known-given, server-impl-Server-D-read-given,
+    server-impl-Server-D-lengthen-given, server-impl-Server-D-list-given, server-impl-Server-D-serve-given,
+    server-impl-Server-D-reply-given
+from Rattle.fatfs.contracts use FileSystem-kept_invariants-Hidden, FileSystem-read-Hidden, ops-Handle-read-Hidden
+from Rattle.mount.specs use Live
+
+abbrev pub wire-num {𝓁} : wire-num-given {𝓁, _}
+wire-num = record { loop-k = λ now. now.v < 2 ^ 64; loop-k-measure = λ now. now.k; }
+
+abbrev pub wire-name_at {𝓁} : wire-name_at-given {𝓁, _}
+wire-name_at = record { loop-k = λ now. now.k ≡ now.k; loop-k-measure = λ now. length now.b - now.k; }
+
+abbrev pub wire-put {𝓁} : wire-put-given {𝓁, _}
+wire-put = record { loop-k = λ now. now.k ≤ now.n; loop-k-measure = λ now. now.n - now.k; }
+
+abbrev pub wire-put_all {𝓁} : wire-put_all-given {𝓁, _}
+wire-put_all = record { loop-k = λ now. now.k ≤ length now.b.now; loop-k-measure = λ now. length now.b - now.k; }
+
+abbrev pub server-hidden_name {𝓁} : server-hidden_name-given {𝓁, _}
+server-hidden_name = record { loop-k = λ now. now.k ≤ 16; loop-k-measure = λ now. 16 - now.k; }
+
+abbrev pub server-impl-Server-D-node_of {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-node_of-given {𝓁, _} g
+server-impl-Server-D-node_of g = record {
+  loop-i = λ now. 1 ≤ now.i;
+  loop-i-measure = λ now. length now.self.nodes - now.i;
+}
+
+abbrev pub server-impl-Server-D-known {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-known-given {𝓁, _} g
+server-impl-Server-D-known g = record {
+  loop-i = λ now. 1 ≤ now.i;
+  loop-i-measure = λ now. length now.self.nodes - now.i;
+}
+
+abbrev pub server-impl-Server-D-read {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-read-given {𝓁, _} g
+server-impl-Server-D-read g = record {
+  loop-left = λ now. Live (g.D-Device.bytes now.self.old.fs.0) now.self.old.fs.1 (Some now.h) × (now.self.old.cur ≡ None);
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub server-impl-Server-D-lengthen {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-lengthen-given {𝓁, _} g
+server-impl-Server-D-lengthen g = record {
+  loop-k = λ now. (now.k ≤ 65536) × (length now.z ≡ now.k)
+    × Live (g.D-Device.bytes now.self.old.fs.0) now.self.old.fs.1 (Some now.h.old) × (now.self.old.cur ≡ None);
+  loop-k-measure = λ now. 65536 - now.k;
+  loop-fuel = λ now. Live (g.D-Device.bytes now.self.old.fs.0) now.self.old.fs.1 (Some now.h.old) × (now.self.old.cur ≡ None);
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub server-impl-Server-D-list {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-list-given {𝓁, _} g
+server-impl-Server-D-list g = record {
+  loop-i = λ now. now.i ≤ length now.es;
+  loop-i-measure = λ now. length now.es - now.i;
+}
+
+abbrev pub server-impl-Server-D-serve {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-serve-given {𝓁, _} g
+server-impl-Server-D-serve g = record {
+  loop-k = λ now. now.k ≡ now.k;
+  loop-k-measure = λ now. length now.b - now.k;
+}
+
+abbrev pub server-impl-Server-D-reply {𝓁} : ⦃the-FileSystem-read : FileSystem-read-Hidden {𝓁}⦄
+  ⦃the-FileSystem-kept_invariants : FileSystem-kept_invariants-Hidden {𝓁}⦄ ⦃the-ops-Handle-read : ops-Handle-read-Hidden {𝓁}⦄
+  → (g : _) → server-impl-Server-D-reply-given {𝓁, _} g
+server-impl-Server-D-reply g = record {
+  loop-k = λ now. now.k ≡ now.k;
+  loop-k-measure = λ now. length now.request - now.k;
+  loop-left = λ now. now.left ≡ now.left;
+  loop-left-measure = λ now. now.left;
+}

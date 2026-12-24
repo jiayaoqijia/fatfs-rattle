@@ -1,0 +1,90 @@
+// Copyright 2026 The fatfs-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The bytes of the kernel's FUSE protocol, version 7.31: numbers in requests, and the parts of answers.
+
+/// The number in the `n` bytes of `b` from `i` on, 0 for bytes past its end.
+#[total]
+pub fn num(b: &[u8], i: usize, n: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        let at = i.saturating_add(k);
+        let c = if at < b.len() { b[at] as u64 } else { 0 };
+        v = (v % 72057594037927936) * 256 + c;
+    }
+    v
+}
+
+/// The bytes of `b` from `i` up to the next 0, or to its end.
+#[total]
+pub fn name_at(b: &[u8], i: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut k = i;
+    while k < b.len() {
+        if b[k] == 0 {
+            return out;
+        }
+        out.push(b[k]);
+        k += 1;
+    }
+    out
+}
+
+/// Puts the `n` low bytes of `v` at the end of `out`, the least significant first.
+#[total]
+pub fn put(out: &mut Vec<u8>, v: u64, n: usize) {
+    let mut rest = v;
+    let mut k = 0;
+    while k < n {
+        out.push((rest % 256) as u8);
+        rest = rest / 256;
+        k += 1;
+    }
+}
+
+/// Puts all of `b` at the end of `out`.
+#[total]
+pub fn put_all(out: &mut Vec<u8>, b: &[u8]) {
+    let mut k = 0;
+    while k < b.len() {
+        out.push(b[k]);
+        k += 1;
+    }
+}
+
+/// An answer to the request `unique`: an error number, 0 for none, and the body.
+#[total]
+pub fn answer(unique: u64, errno: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let len = if errno == 0 { (body.len() as u64).saturating_add(16) } else { 16 };
+    put(&mut out, len, 4);
+    // The kernel takes the error as a negative number.
+    put(&mut out, if errno == 0 || errno > 4294967295 { 0 } else { 4294967296 - errno }, 4);
+    put(&mut out, unique, 8);
+    if errno == 0 {
+        put_all(&mut out, body);
+    }
+    out
+}
+
+/// What the kernel knows of a file or directory.
+#[total]
+pub fn put_attr(out: &mut Vec<u8>, ino: u64, dir: bool, size: u64, uid: u64, gid: u64) {
+    put(out, ino, 8);
+    put(out, size, 8);
+    put(out, size / 512 + if size % 512 == 0 { 0 } else { 1 }, 8);
+    // January 1, 1980, for each of the three times.
+    put(out, 315532800, 8);
+    put(out, 315532800, 8);
+    put(out, 315532800, 8);
+    put(out, 0, 12);
+    put(out, if dir { 16877 } else { 33261 }, 4);
+    put(out, 1, 4);
+    put(out, uid, 4);
+    put(out, gid, 4);
+    put(out, 0, 4);
+    put(out, 4096, 4);
+    put(out, 0, 4);
+}

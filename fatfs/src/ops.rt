@@ -4,13 +4,13 @@
 //! Changes of a directory on the device.
 
 use crate::change::{dir_put, free_list, grow_dir, in_region, zeros};
-use crate::dir::{entries, find_at, is_dot, only_dots, Entry};
+use crate::dir::{entries, find_at, find_index, is_dot, only_dots, Entry};
 use crate::edit::{dot_entry, plan_add, plan_drop, plan_size, Plan};
 use crate::file::{at_end, start, File};
 use crate::read::{dir_bytes, dir_entries, parts, walk};
 use crate::table::{chain, free_clusters, read_le, top};
 use crate::write::{two_numbers, opened, overwrite, put, roomy, set_entry, take_free};
-use crate::{Device, Error, FileSystem};
+use crate::{Device, Dir, Error, FileSystem};
 use std::marker::Model;
 
 ghost { from native.List use replicate, take };
@@ -605,5 +605,67 @@ pub fn flush<D: Device>(fs: &mut FileSystem<D>) -> Result<(), Error>
     match hints(fs) {
         Ok(_) => sync(fs),
         Err(e) => Err(e),
+    }
+}
+
+/// The entry of the directory at `d` that a name gives.
+#[total]
+pub fn lookup<D: Device>(fs: &FileSystem<D>, d: u64, name: &[u8]) -> Result<Entry, Error>
+    ensures {
+        (e : _) → result ≡ Ok e → (es : List specs.Entry)
+          × (specs.entries_at (D-Device.bytes fs.now.0) fs.now.1 d ≡ Ok es) × (specs.find es name.now ≡ Ok e)
+    }
+{
+    let mut es = match dir_entries(fs, d) {
+        Ok(es) => es,
+        Err(e) => return Err(e),
+    };
+    let i = find_index(&es, name);
+    if i >= es.len() {
+        return Err(Error::NotFound);
+    }
+    Ok(es.swap_remove(i))
+}
+
+/// The handle of an entry of the directory at `d`.
+#[total]
+pub fn handle(d: u64, e: &Entry) -> Handle
+    ensures { result ≡ record { dir = d; at = e.now.at_index; file = specs.start e.now.first e.now.size } }
+    ensures fresh { specs.Fresh result }
+{
+    Handle { dir: d, at: e.at_index, file: start(e.first, e.size) }
+}
+
+/// The slot of the handle's entry, and the number of the directory that holds it.
+impl Handle {
+    #[total]
+    pub fn slot(&self) -> u64
+        ensures { result ≡ self.now.at }
+    {
+        self.at
+    }
+
+    #[total]
+    pub fn dir(&self) -> Dir
+        ensures { result ≡ self.now.dir }
+    {
+        Dir::at(self.dir)
+    }
+
+    /// The handle of the file whose entry is at `slot` of `dir`, with its first cluster and size, at its start.
+    #[total]
+    pub fn from_parts(dir: &Dir, slot: u64, first: u64, size: u64) -> Handle
+        ensures { result ≡ record { dir = dir.now; at = slot; file = specs.start first size } }
+        ensures fresh { specs.Fresh result }
+    {
+        Handle { dir: dir.number(), at: slot, file: start(first, size) }
+    }
+
+    /// The first cluster of the file, 0 for none.
+    #[total]
+    pub fn first(&self) -> u64
+        ensures { result ≡ self.now.file.first }
+    {
+        self.file.first()
     }
 }

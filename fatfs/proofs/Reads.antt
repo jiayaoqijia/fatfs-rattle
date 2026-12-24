@@ -9,8 +9,8 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, not, take, true,
     ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.fatfs.crate.needs use
-    boot-le_at-loop-k-preserved-goal, boot-le_at-returns-goal, impl-Device-for-MemDevice-read_at-loop-i-preserved-goal,
-    impl-Device-for-MemDevice-read_at-returns-goal, table-read_le-loop-j-preserved-goal, table-read_le-returns-goal,
+    boot-le_at-loop-k-preserved-goal, boot-le_at-returns-goal, write-fill-loop-i-preserved-goal,
+    write-fill-returns-clause-bytes-goal, table-read_le-loop-j-preserved-goal, table-read_le-returns-goal,
     table-read_le-returns-then-off-size-goal, table-read_le-loop-j-init-goal
 from Rattle.fatfs.crate.proofs.Basics use elem-at
 from Rattle.fatfs.specs.Boot use ReadAt, le
@@ -69,16 +69,15 @@ boot-le_at-returns known =
     rw (z, le-zero known.args.b.now known.args.i) (omega) in
   sym e0 ∙ I.2
 
-pub impl-Device-for-MemDevice-read_at-loop-i-preserved {𝓁} : impl-Device-for-MemDevice-read_at-loop-i-preserved-goal {𝓁}
-impl-Device-for-MemDevice-read_at-loop-i-preserved known =
+pub write-fill-loop-i-preserved {𝓁} : write-fill-loop-i-preserved-goal {𝓁}
+write-fill-loop-i-preserved known =
   let I = known.loop-i.invariant in
   let buf : List ℕ = known.loop-i.buf in
   let i : ℕ = known.loop-i.i in
-  let o : ℕ = known.o.result in
-  let d : List ℕ = known.args.self.now.data in
-  let v : ℕ = known.element-value.value in
-  let ed : known.deref-buf.result.now ≡ d = known.deref-buf.ensures.value in
-  let ev : get_or d (o + i) 0 ≡ v = elem-at d (o + i) v (subst (λ x. get_elem? x (o + i) ≡ Some v) ed known.element-value.is) in
+  let o : ℕ = known.args.o in
+  let d : List ℕ = known.args.data.now in
+  let v : ℕ = known.element-data.value in
+  let ev : get_or d (o + i) 0 ≡ v = elem-at d (o + i) v known.element-data.is in
   let li : i < length buf = omega (known.loop-i-test.is, known.len.ensures.value) in
   ( grind (lengths, known.i.is, li)
   , λ j lj.
@@ -87,22 +86,22 @@ impl-Device-for-MemDevice-read_at-loop-i-preserved known =
         inl p ↦ get_or-set-ne buf i j v 0 (λ q. absurd (omega (p, q))) ∙ I.1 j p
       | inr p ↦ rw p (get_or-set_same buf i v 0 li ∙ sym ev) ] )
 
-pub impl-Device-for-MemDevice-read_at-returns {𝓁} : impl-Device-for-MemDevice-read_at-returns-goal {𝓁}
-impl-Device-for-MemDevice-read_at-returns known =
+pub write-fill-returns-clause-bytes {𝓁} : write-fill-returns-clause-bytes-goal {𝓁}
+write-fill-returns-clause-bytes known =
   let I = known.loop-i.invariant in
   let buf : List ℕ = known.loop-i.buf in
   let n : ℕ = length known.args.buf.old in
-  let o : ℕ = known.args.off in
-  let d : List ℕ = known.args.self.now.data in
+  let o : ℕ = known.args.o in
+  let d : List ℕ = known.args.data.now in
   let eb : known.args.buf.new ≡ buf = known.end-buf in
   let ln : length buf ≡ n = known.loop-i.buf-keeps_length in
   let li : n ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value, ln) in
   let rq : o + n ≤ length d = known.requires in
   let eq : buf ≡ take n (drop o d) =
     ext_get_or 0 buf (take n (drop o d)) (grind (lengths, ln, rq))
-      (λ j lj. I.1 j (omega (lj, ln, li)) ∙ ap (λ x. get_or d x 0) (omega known.o.is)
+      (λ j lj. I.1 j (omega (lj, ln, li)) ∙ refl
         ∙ sym (get_or-take n (drop o d) j 0 (omega (lj, ln)) ∙ get_or-drop o d j 0)) in
-  record { value = ap length eb ∙ ln; unnamed-2 = eb ∙ eq }
+  eb ∙ eq
 
 pub get_or-past : (l : List ℕ) (i : ℕ) → length l ≤ i → get_or l i 0 ≡ 0
 get_or-past [] i h = refl

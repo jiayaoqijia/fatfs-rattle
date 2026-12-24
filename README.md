@@ -55,7 +55,7 @@
 > to the file nor to its directories keeps its data and its place in its chain. If the device fails in the middle of
 > `write_all` or `save`, that data is still safe.
 > **Proved for all functions:** on any bytes they end with an error or an answer, never a panic, a read or write outside
-> the device or an endless loop.
+> the device or an endless loop. With a `FileDevice`, that holds as long as the operating system's own calls return.
 > **Only tested:** that the definition reads and writes a volume as Linux does; that a change is made when it should be,
 > since the contracts allow a refusal; and that a whole good volume stays good. In 72 random scripts, 13,362 changes made
 > here and by Linux's own vfat driver gave the same trees and bytes, and `fsck.fat` found nothing in any volume written
@@ -66,7 +66,10 @@
 > of a name; `rename` never replaces a file; a file's new size is in its directory only after `save`; empty parts of a
 > path are passed over, and `.` and `..` are not steps of a path; `seek` stops at the size; and the kind of FAT is
 > decided as Linux decides it, so a FAT32 with few clusters opens.
-> **Limits:** a whole image is held in memory. Each change of a directory reads all of it, so making n files in one
+> **Mounting:** [`mount`](mount) serves a volume to Linux through FUSE, so that any program can use it. Proved for it: on any
+> request it ends with an answer and never panics, and it calls the proved functions only as their contracts ask. Not
+> proved: that its answers are what a file system should give, which is tested against Linux's own driver.
+> **Limits:** a whole image is held in memory, also of a disk that is mounted. Each change of a directory reads all of it, so making n files in one
 > directory takes time in proportion to n². See [Tests](#tests).
 
 ## Features
@@ -81,6 +84,7 @@
 - A change of a directory is made in memory first and read back with the proved reader. Only if exactly the right entry
   changed is it written.
 - A file keeps its place in its chain, so reading it through costs time in proportion to its size.
+- A volume in a file or on a disk can be [mounted](#mount-it) and used by any program: `git`, `tar` and SQLite work on it.
 - The device is a trait with a ghost history of its writes and syncs.
 - No `unsafe`, no axioms, no dependencies but Rattle's standard library.
 
@@ -123,6 +127,17 @@ last line says if it left that out. The benchmark needs those images: give it `b
 
 The first build also checks the proofs of Rattle's standard library, which took about a quarter of an hour on 8 cores.
 This library's own proofs take a few minutes more.
+
+### Mount it
+
+```bash
+mkfs.fat -C stick.img 100000 && mkdir -p folder
+sudo mount/fatfs-mount stick.img folder        # or a partition, such as /dev/sdb1, that nothing else has mounted
+cp README.md folder/ && ls -l folder
+sudo umount folder                             # ends the server and makes everything durable
+```
+
+Try it with a copy first: this is research code, and it writes to the disk that you give it.
 
 ### In your own project
 
@@ -234,6 +249,11 @@ in use keeps.
 data of every cluster in use that isn't the file's or the directory's is as before. The table may be left changed in
 part.
 
+**The mount can't be made to crash.** Every function of [`mount/src`](mount/src) but the main loop is total: whatever bytes
+come as a request, it answers or says why not. The server keeps the file it is at open between requests, with the
+invariant that it can be read and written on the volume as it is. What the kernel's protocol means isn't defined here,
+so that an answer is the right one is tested, not proved.
+
 **Reading costs a step per cluster.** A `File` keeps the cluster it is at, and `read`'s contract keeps the invariant
 that this is the chain's cluster at that index. Reading on goes one step along the chain; only a seek backwards starts
 from the first cluster again. `iter` reads a directory's chain once and its bytes once.
@@ -322,6 +342,27 @@ flowchart LR
     class x bad
 ```
 
+**The mount.** [`mount/fatfs-mount`](mount/fatfs-mount) opens `/dev/fuse`, mounts it, and gives it to the server as its
+standard input. Each request is one read, and each answer one write.
+
+```mermaid
+flowchart LR
+    p["any program"] --> k["Linux kernel"]
+    k -->|"request"| s["mount: the server"]
+    s -->|"answer"| k
+    s --> f["fatfs: the proved<br/>file system"]
+    f --> c["copy in memory"]
+    f --> d["image or disk"]
+    classDef proved fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1b
+    class f proved
+```
+
+A file that is removed while it is open gets a hidden name, `.fuse_hidden…`, and goes when the last program closes it. A
+rename over an existing file removes that one first, so a crash between the two leaves only the new file, under its old
+name. Owner, mode and
+times can't be changed. Renaming a file to the same name in another case does nothing, because the kernel takes the two
+for one.
+
 ## API
 
 | Rust crate | Here |
@@ -345,7 +386,7 @@ flowchart LR
 
 - `format_volume`, time stamps and the volume label. New entries are dated January 1, 1980.
 - A `rename` that replaces a file, or that changes only the case of a name.
-- A device other than memory: a file on disk or a block device. The trait `Device` is public, with its contracts.
+- A device that reads from the disk as it goes: `FileDevice` holds a copy of the whole volume in memory.
 - Partition tables: an image must start with its boot sector. exFAT.
 - `SeekFrom::End` and `SeekFrom::Current`, and code pages other than the one the definition reads short names with.
 
@@ -381,6 +422,7 @@ help with the language and its proofs, so install them too.
 | [`fatfs/src`](fatfs/src) | The code, with its contracts |
 | [`fatfs/specs`](fatfs/specs) | The definition, and [lemmas](fatfs/specs/Lemmas) for callers |
 | [`fatfs/proofs`](fatfs/proofs) | The proofs |
+| [`mount`](mount) | The server that lets Linux mount a volume |
 | [`example`](example) | A small program with a contract and its proof, to start from |
 | [`skills`](skills) | The [skill for AI models](#use-it-with-an-ai-model) |
 | [`tests/images`](tests/images) | Images made by `mkfs.fat` and filled by Linux, and two small ones to start from |
@@ -446,6 +488,23 @@ with 512-byte clusters:
 Each new file reads its whole directory twice, so many files in one directory cost time in proportion to n². Opening a
 file and going to its end costs a step for each of its clusters.
 
+### Mounted
+
+[`tests/images/mounted.sh`](tests/images/mounted.sh) mounts the same volume twice, through [`mount`](mount) and through
+Linux's vfat driver, and does the same work on both: random scripts of changes, `tar`, a git repository with commits and
+`git gc`, SQLite with two kinds of journal, and 4,000 random reads, writes and truncations of one file, each read checked. The
+answers, trees and bytes were the same in 8 scripts with 1,490 changes and in every program, and `fsck.fat` found
+nothing.
+
+On a FAT32 image with 4 KB clusters, on one machine that was shared with other work:
+
+| | `mount` | Linux vfat |
+|:--|--:|--:|
+| Writing files of 100, 200 and 400 MB, with a sync | 0.6, 1.3, 2.5 s | 0.4, 0.9, 1.8 s |
+| Making 500, 1,000 and 2,000 files in one directory | 0.3, 1.2, 4.8 s | 0.2, 0.7, 2.2 s |
+
+Reading isn't compared, since `mount` reads from its copy in memory.
+
 ### Growth of reading
 
 The timings in [`tests/growth`](tests/growth) take n, 2n and 4n copies of one piece of each construct, in images that
@@ -503,6 +562,11 @@ The contracts say that a change takes only free clusters and leaves every other 
 that the tests wrote passes `fsck.fat`. Two things can still go wrong: a crash or a pulled stick in the middle of a
 change, as with any FAT driver, and a volume that was damaged before, where two files share a cluster. Keep a copy of
 what matters: this is research code.
+
+### Can I mount my USB stick with it?
+
+Yes, with its partition as the image, if nothing else has it mounted and it fits in memory. Use a stick whose files you
+can lose.
 
 ### Why is the new size not in the directory at once?
 
