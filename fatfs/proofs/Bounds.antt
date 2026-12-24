@@ -30,21 +30,43 @@ pub small-16 : (b : Bool) (n : ℕ) → (b ≡ false → n < 65525) → eqb (kin
 small-16 true n g k = absurd (cc k)
 small-16 false n g k = g refl
 
-pub sane-of : (b : Bool) (sector per reserved fats re spf active rc total size : ℕ)
+pub copies-small : (m : Bool) (fats : ℕ) → 0 < fats → fats < 256 → (1 ≤ cond m fats 1) × (cond m fats 1 < 256)
+copies-small true fats h k = (h, k)
+copies-small false fats h k = (omega, omega)
+
+-- The copies that a write goes to end where the last table does, at the latest.
+pub copies-end : (m : Bool) (x r fats spf s : ℕ) → cond m 0 x < fats
+  → (r + cond m 0 x * spf) * s + cond m fats 1 * (spf * s) ≤ (r + fats * spf) * s
+copies-end true x r fats spf s h =
+  let e : fats * (spf * s) ≡ fats * spf * s = sym (mul_assoc fats spf s) in
+  let z : (r + 0 * spf) * s ≡ r * s = ap (λ y. y * s) (omega) in
+  omega (e, z, add-mul r (fats * spf) s)
+copies-end false x r fats spf s h =
+  let m : (x + 1) * spf ≤ fats * spf = mul-le-mul_right spf (omega h) in
+  let e : (x + 1) * spf ≡ x * spf + 1 * spf = add-mul x 1 spf in
+  let t : (r + x * spf + spf) * s ≤ (r + fats * spf) * s = mul-le-mul_right s (omega (m, e)) in
+  omega (t, add-mul (r + x * spf) spf s)
+
+pub small-12 : (b : Bool) (n : ℕ) → eqb (kind_by b n) 12 ≡ true → n < 4085
+small-12 b n h = grind (h)
+
+pub sane-of : (b m : Bool) (sector per reserved fats re spf x rc total size : ℕ)
   → sector_size_ok sector ≡ true → per_cluster_ok per ≡ true → reserved < 65536 → fats < 256 → re < 65536
-  → spf < 2 ^ 32 → active < fats → rc < 2 ^ 32 → total < 2 ^ 32
+  → spf < 2 ^ 32 → 0 < reserved → cond m 0 x < fats → rc < 2 ^ 32 → total < 2 ^ 32
   → reserved + fats * spf + (re * 32 + sector - 1) / sector < total → total * sector ≤ size
   → (b ≡ true → (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per ≤ 268435445)
   → (b ≡ false → (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per < 65525)
   → Sane (record {
       sector = sector; per_cluster = per; cluster = sector * per;
       kind = kind_by b ((total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per);
-      fat_at = (reserved + active * spf) * sector; root_at = (reserved + fats * spf) * sector; root_bytes = re * 32;
+      fat_at = (reserved + cond m 0 x * spf) * sector; root_at = (reserved + fats * spf) * sector; root_bytes = re * 32;
       root_cluster = rc; data_at = (reserved + fats * spf + (re * 32 + sector - 1) / sector) * sector;
-      clusters = (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per; total = total }) size
-sane-of b sector per reserved fats re spf active rc total size h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 =
+      clusters = (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per; total = total;
+      copies = cond m fats 1; copy_size = spf * sector }) size
+sane-of b m sector per reserved fats re spf x rc total size h1 h2 h3 h4 h5 h6 h0 h7 h8 h9 h10 h11 h12 h13 =
   let s1 : (512 ≤ sector) × (sector ≤ 4096) = grind (h1) in
   let p1 : (1 ≤ per) × (per ≤ 128) = grind (h2) in
+  let active : ℕ = cond m 0 x in
   let rs : ℕ = (re * 32 + sector - 1) / sector in
   let a : ℕ = reserved + fats * spf in
   let first : ℕ = a + rs in
@@ -62,7 +84,29 @@ sane-of b sector per reserved fats re spf active rc total size h1 h2 h3 h4 h5 h6
   let e2 : first * sector + (total - first) * sector ≡ total * sector = sym (add-mul first (total - first) sector) ∙ ap (λ x. x * sector) (omega h10) in
   let cl : n ≤ 268435445 = small-clusters b n h12 h13 in
   ( s1.0, s1.1, p1.0, p1.1, refl, kind-ok b n, small-16 b n h13, fa, ra, omega h5, dl, h8, cl, h9, h11
-  , omega (e1, ns, e2), λ _. cl )
+  , omega (e1, ns, e2), λ _. cl
+  , (let f1 : 1 * sector ≤ (reserved + active * spf) * sector = mul-le-mul_right sector (omega h0) in omega (f1, s1.0))
+  , (copies-small m fats (omega h7) h4).0, (copies-small m fats (omega h7) h4).1, copies-end m x reserved fats spf sector h7, small-12 b n )
+
+-- The same, for the numbers as the code names them on its way.
+pub sane-from : (b m : Bool) (sector per reserved fats re spf x rc total size rs first n kind active copies : ℕ)
+  → rs ≡ (re * 32 + sector - 1) / sector → first ≡ reserved + fats * spf + rs → n ≡ (total - first) / per
+  → kind ≡ kind_by b n → active ≡ cond m 0 x → copies ≡ cond m fats 1
+  → sector_size_ok sector ≡ true → per_cluster_ok per ≡ true → reserved < 65536 → fats < 256 → re < 65536
+  → spf < 2 ^ 32 → 0 < reserved → active < fats → rc < 2 ^ 32 → total < 2 ^ 32 → first < total → total * sector ≤ size
+  → (b ≡ true → n ≤ 268435445) → (b ≡ false → n < 65525)
+  → Sane (record {
+      sector = sector; per_cluster = per; cluster = sector * per; kind = kind; fat_at = (reserved + active * spf) * sector;
+      root_at = (reserved + fats * spf) * sector; root_bytes = re * 32; root_cluster = rc; data_at = first * sector;
+      clusters = n; total = total; copies = copies; copy_size = spf * sector }) size
+sane-from b m sector per reserved fats re spf x rc total size rs first n kind active copies e1 e2 e3 e4 e5 e6 h1 h2 h3 h4 h5 h6
+  h0 h7 h8 h9 h10 h11 h12 h13 =
+  let f : first ≡ reserved + fats * spf + (re * 32 + sector - 1) / sector = e2 ∙ ap (λ y. reserved + fats * spf + y) e1 in
+  let k : n ≡ (total - (reserved + fats * spf + (re * 32 + sector - 1) / sector)) / per = e3 ∙ ap (λ y. (total - y) / per) f in
+  let S = sane-of b m sector per reserved fats re spf x rc total size h1 h2 h3 h4 h5 h6 h0
+    (subst (λ y. y < fats) e5 h7) h8 h9 (subst (λ y. y < total) f h10) h11
+    (λ q. subst (λ y. y ≤ 268435445) k (h12 q)) (λ q. subst (λ y. y < 65525) k (h13 q)) in
+  rw (e4, e5, e6, k, f) S
 
 -- A cluster of the volume lies in the device, and is at most 512 KiB.
 pub cluster-fits : (g : Geometry) (size n : ℕ) → Sane g size → 2 ≤ n → n < g.clusters + 2

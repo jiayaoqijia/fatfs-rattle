@@ -1,0 +1,245 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Changes of a directory, one after another: what each leaves alone, all of them leave alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl, take, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, at
+from Rattle.fatfs.specs.Edit use
+    AddedIn, DroppedIn, Elsewhere, Extended, Planned, PlannedDrop, PlannedSize, ResizedIn, TableKept
+from Rattle.fatfs.specs.Entries use Entry, entries
+from Rattle.fatfs.specs.Lemmas.Change use chain-same, chain-sound, dir-chain, dir-clusters, dir-region, sound-size, table-same
+from Rattle.fatfs.specs.Lemmas.Data use bytes-length
+from Rattle.fatfs.specs.Lemmas.Links use count-append, count-nil
+from Rattle.fatfs.specs.Lemmas.Store use held-facts, one-self
+from Rattle.fatfs.specs.Read use dir_at, entries_at
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, in_volume, raw
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.specs.Write use DirGrown, DirHas, DirOnly, DirSpared, Roomy, dir_first, in_region, patch
+from Rattle.fatfs.types use Error
+from native.List use get_elem?, lengths, replicate
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub elsewhere-refl : (bs : List ℕ) (g : Geometry) (d : ℕ) → Elsewhere bs bs g d
+elsewhere-refl bs g d = (refl, (λ f i a b. refl), λ cs h x i n u. refl)
+
+pub kept-refl : (bs : List ℕ) (g : Geometry) (d : ℕ) → TableKept bs bs g d
+kept-refl bs g d cs h x i n u = refl
+
+pub extended-refl : (bs : List ℕ) (g : Geometry) (d : ℕ) → Extended bs bs g d
+extended-refl bs g d cs h = ([], subst (DirHas bs g d) (sym (append-nil cs)) h, λ x c. absurd (omega (count-nil x, c)))
+
+-- A cluster that is in use and not the directory's is not one that the directory got since.
+pub still-out : (old mid : List ℕ) (g : Geometry) (cs ms : List ℕ) (x : ℕ) → ((z : ℕ) → 0 < count z ms → raw old g z ≡ 0)
+  → count x cs ≡ 0 → raw old g x ≢ 0 → count x (cs ++ ms) ≡ 0
+still-out old mid g cs ms x f n u =
+  let w : (count x ms ≡ 0) ⊎ (0 < count x ms) = omega in
+  elim w [ inl z ↦ omega (count-append x cs ms, n, z) | inr p ↦ absurd (u (f x p)) ]
+
+pub elsewhere-spared : (old mid new : List ℕ) (g : Geometry) (d : ℕ) → Elsewhere old mid g d → TableKept old mid g d
+  → Extended old mid g d → DirSpared mid new g d → Elsewhere old new g d
+elsewhere-spared old mid new g d E K X S =
+  ( S.0 ∙ E.0, (λ f i a b. S.1 i a b ∙ E.1 f i a b)
+  , λ cs h x i n u.
+      let w = X cs h in
+      S.2 (cs ++ w.0) w.1 x i (still-out old mid g cs w.0 x w.2 n u) (λ z. u (sym (K cs h x i n u) ∙ z)) ∙ E.2 cs h x i n u )
+
+pub elsewhere-only : (old mid new : List ℕ) (g : Geometry) (d : ℕ) → Elsewhere old mid g d → TableKept old mid g d
+  → Extended old mid g d → DirOnly mid new g d → Elsewhere old new g d
+elsewhere-only old mid new g d E K X S =
+  ( S.0 ∙ E.0, (λ f i a b. S.2 f i b ∙ E.1 f i a b)
+  , λ cs h x i n u.
+      let w = X cs h in S.3 (cs ++ w.0) w.1 x i (still-out old mid g cs w.0 x w.2 n u) ∙ E.2 cs h x i n u )
+
+-- A new cluster of the directory was free at the start as well.
+pub new-was-free : (old mid : List ℕ) (g : Geometry) (d m : ℕ) (cs ms : List ℕ) → TableKept old mid g d → DirHas old g d cs
+  → DirHas mid g d (cs ++ ms) → in_volume g m ≡ true → raw mid g m ≡ 0 → raw old g m ≡ 0
+new-was-free old mid g d m cs ms K h h2 i z =
+  let w : (raw old g m ≡ 0) ⊎ (0 < raw old g m) = omega in
+  elim w [
+    inl q ↦ q
+  | inr p ↦
+      let u : raw old g m ≢ 0 = λ q. absurd (omega (p, q)) in
+      let v : (count m cs ≡ 0) ⊎ (0 < count m cs) = omega in
+      elim v [
+        inl n ↦ absurd (u (sym (K cs h m i n u) ∙ z))
+      | inr c ↦
+          let c2 : 0 < count m (cs ++ ms) = omega (c, count-append m cs ms) in
+          absurd (used h2 c2 z) ] ]
+  where
+    used : DirHas mid g d (cs ++ ms) → 0 < count m (cs ++ ms) → raw mid g m ≡ 0 → ⊥
+    used (inl p) c z = omega (ap (count m) p.1, count-nil m, c)
+    used (inr p) c z = (held-facts mid g (dir_first g d) (cs ++ ms) (inr p.1)).2 m c z
+
+pub grown-extends : (old mid new : List ℕ) (g : Geometry) (d : ℕ) → TableKept old mid g d → Extended old mid g d
+  → DirGrown mid new g d → TableKept old new g d × Extended old new g d
+grown-extends old mid new g d K X G =
+  ( (λ cs h x i n u.
+      let w = X cs h in
+      let y = G (cs ++ w.0) w.1 in
+      let ux : raw mid g x ≢ 0 = λ z. u (sym (K cs h x i n u) ∙ z) in
+      let o = still-out old mid g cs w.0 x w.2 n u in
+      let o2 : count x ((cs ++ w.0) ++ (y.0 ∷ [])) ≡ 0 =
+        let v : (count x (y.0 ∷ []) ≡ 0) ⊎ (0 < count x (y.0 ∷ [])) = omega in
+        elim v [
+          inl z ↦ omega (count-append x (cs ++ w.0) (y.0 ∷ []), o, z)
+        | inr p ↦ absurd (ux (ap (raw mid g) (free-is y.0 x p) ∙ y.3)) ] in
+      (y.5 x i o2).0 ∙ K cs h x i n u)
+  , λ cs h.
+      let w = X cs h in
+      let y = G (cs ++ w.0) w.1 in
+      ( w.0 ++ (y.0 ∷ [])
+      , subst (DirHas new g d) (append_assoc cs w.0 (y.0 ∷ [])) y.1
+      , λ x c.
+          let v : (0 < count x w.0) ⊎ (0 < count x (y.0 ∷ [])) = omega (count-append x w.0 (y.0 ∷ []), c) in
+          elim v [
+            inl p ↦ w.2 x p
+          | inr p ↦ ap (raw old g) (free-is y.0 x p) ∙ new-was-free old mid g d y.0 cs w.0 K h w.1 y.2 y.3 ] ) )
+  where
+    free-is : (m x : ℕ) → 0 < count x (m ∷ []) → x ≡ m
+    free-is m x c =
+      let w : (x ≡ m) ⊎ (x ≢ m) = or x m in
+      elim w [ inl q ↦ q | inr n ↦ absurd (omega (skip x m n, c)) ]
+      where
+        or : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+        or a b = let w : (a ≡ b) ⊎ ((a < b) ⊎ (b < a)) = omega in
+          elim w [ inl q ↦ inl q | inr r ↦ inr (λ q. absurd (elim r [ inl l ↦ omega (l, q) | inr l ↦ omega (l, q) ])) ]
+        skip : (x m : ℕ) → x ≢ m → count x (m ∷ []) ≡ 0
+        skip x m n = unfold count in grind (n)
+
+-- The directory's bytes after it has grown: zeros at their end.
+pub grown-bytes : (mid new : List ℕ) (g : Geometry) (d : ℕ) (b : List ℕ) → in_region g d ≡ false → dir_at mid g d ≡ Ok b
+  → DirGrown mid new g d → dir_at new g d ≡ Ok (b ++ replicate g.cluster 0)
+grown-bytes mid new g d b h k G = go (chain mid g (dir_first g d)) refl (sym (dir-chain mid g d h) ∙ k)
+  where
+    go : (r : Result (List ℕ) Error) → chain mid g (dir_first g d) ≡ r
+      → elim r [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of mid g cs) ] ≡ Ok b → dir_at new g d ≡ Ok (b ++ replicate g.cluster 0)
+    go (Err e) q p = absurd (cc p)
+    go (Ok cs) q p =
+      let y = G cs (inr (h, q)) in
+      let c : chain new g (dir_first g d) ≡ Ok (cs ++ (y.0 ∷ [])) =
+        elim y.1 [ inl z ↦ absurd (cc (sym h ∙ z.0)) | inr z ↦ z.1 ] in
+      let eb : bytes_of mid g cs ≡ b = cc p in
+      dir-chain new g d h ∙ rw c (ap Ok (y.4 ∙ ap (λ v. v ++ replicate g.cluster 0) eb))
+
+-- A change of the directory's bytes only leaves its clusters and the table.
+pub only-keeps : (old new : List ℕ) (g : Geometry) (d : ℕ) → Sane g (length old) → Roomy g → DirOnly old new g d
+  → TableKept old new g d × Extended old new g d
+only-keeps old new g d s r o =
+  let t = table-same old new g s r o.0 o.1 in
+  ( (λ cs h x i n u. t x i)
+  , λ cs h. ([], has cs h t, λ x c. absurd (omega (count-nil x, c))) )
+  where
+    has : (cs : List ℕ) → DirHas old g d cs → ((x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw old g x) → DirHas new g d (cs ++ [])
+    has cs (inl p) t = rw (append-nil cs) (inl p)
+    has cs (inr p) t = rw (append-nil cs) (inr (p.0, chain-same old new g (dir_first g d) cs t p.1))
+
+pub dir-member : (bs : List ℕ) (g : Geometry) (d : ℕ) (cs : List ℕ) (x : ℕ) → DirHas bs g d cs → 0 < count x cs
+  → in_volume g x ≡ true
+dir-member bs g d cs x (inl p) c = absurd (omega (ap (count x) p.1, count-nil x, c))
+dir-member bs g d cs x (inr p) c = (held-facts bs g (dir_first g d) cs (inr p.1)).0 x c
+
+pub both-keep : (old mid new : List ℕ) (g : Geometry) (d : ℕ) → TableKept old mid g d × Extended old mid g d
+  → TableKept mid new g d × Extended mid new g d → TableKept old new g d × Extended old new g d
+both-keep old mid new g d p q =
+  ( (λ cs h x i n u.
+      let w = p.1 cs h in
+      let ux : raw mid g x ≢ 0 = λ z. u (sym (p.0 cs h x i n u) ∙ z) in
+      q.0 (cs ++ w.0) w.1 x i (still-out old mid g cs w.0 x w.2 n u) ux ∙ p.0 cs h x i n u)
+  , λ cs h.
+      let w = p.1 cs h in
+      let y = q.1 (cs ++ w.0) w.1 in
+      ( w.0 ++ y.0
+      , subst (DirHas new g d) (append_assoc cs w.0 y.0) y.1
+      , λ x c.
+          let v : (0 < count x w.0) ⊎ (0 < count x y.0) = omega (count-append x w.0 y.0, c) in
+          elim v [ inl a ↦ w.2 x a | inr a ↦
+              let i : in_volume g x ≡ true = dir-member new g d ((cs ++ w.0) ++ y.0) x y.1 (omega (count-append x (cs ++ w.0) y.0, a)) in
+              new-was-free old mid g d x cs w.0 p.0 h w.1 i (y.2 x a) ] ) )
+
+-- The root in its region has no clusters to add one to.
+pub region-stays : (mid new : List ℕ) (g : Geometry) (d : ℕ) → DirGrown mid new g d → in_region g d ≡ false
+region-stays mid new g d G = go (in_region g d) refl
+  where
+    go : (b : Bool) → in_region g d ≡ b → in_region g d ≡ false
+    go false q = q
+    go true q =
+      let y = G [] (inl (q, refl)) in
+      absurd (elim y.1 [ inl z ↦ cc z.1 | inr z ↦ cc (sym q ∙ z.0) ])
+
+-- A directory has fewer than 2 ^ 45 bytes.
+pub dir-size : (bs : List ℕ) (g : Geometry) (d : ℕ) (b : List ℕ) → Sane g (length bs) → dir_at bs g d ≡ Ok b → length b < 2 ^ 45
+dir-size bs g d b s h = go (in_region g d) refl
+  where
+    go : (r : Bool) → in_region g d ≡ r → length b < 2 ^ 45
+    go true q =
+      let e : b ≡ take g.root_bytes (drop g.root_at bs) = cc (sym h ∙ dir-region bs g d q) in
+      let l : length (take g.root_bytes (drop g.root_at bs)) ≤ g.root_bytes = grind (lengths) in
+      omega (l, ap length e, s.9)
+    go false q =
+      let w = dir-clusters bs g d b q h in
+      let S = chain-sound bs g (dir_first g d) w.0 w.1 in
+      omega (ap length w.2, bytes-length bs g w.0 s S.0, sound-size g (length bs) w.0 s S)
+
+-- ---- What the entries on the device are after a plan
+
+pub entries-of : (bs : List ℕ) (g : Geometry) (d : ℕ) (b : List ℕ) → dir_at bs g d ≡ Ok b
+  → entries_at bs g d ≡ Ok (entries b (eqb g.kind 32))
+entries-of bs g d b h = rw h refl
+
+pub entries-from : (bs : List ℕ) (g : Geometry) (d : ℕ) (b : List ℕ) (es : List Entry) → dir_at bs g d ≡ Ok b
+  → entries_at bs g d ≡ Ok es → es ≡ entries b (eqb g.kind 32)
+entries-from bs g d b es h k = cc (sym k ∙ entries-of bs g d b h)
+
+pub added-in : (old new : List ℕ) (g : Geometry) (d : ℕ) (b name s b2 : List ℕ) (attrs first size i grow k : ℕ)
+  → dir_at old g d ≡ Ok b → Planned b (eqb g.kind 32) name attrs first size i s grow b2 k
+  → dir_at new g d ≡ Ok (patch (b ++ replicate grow 0) (32 * i) s) → AddedIn old new g d name attrs first size
+added-in old new g d b name s b2 attrs first size i grow k h P n es q =
+  let e : es ≡ entries b (eqb g.kind 32) = entries-from old g d b es h q in
+  let n2 : dir_at new g d ≡ Ok b2 = n ∙ ap Ok (sym P.1) in
+  rw e (entries b2 (eqb g.kind 32), entries-of new g d b2 n2, P.2, (k, P.3))
+
+pub no-growth : (b : List ℕ) (grow cl : ℕ) → grow ≡ 0 → b ++ replicate (grow * cl) 0 ≡ b
+no-growth b grow cl h =
+  let e : grow * cl ≡ 0 = rw h (zero-times cl) in
+  ap (λ v. b ++ replicate v 0) e ∙ ap (λ v. b ++ v) none ∙ append-nil b
+  where
+    none : replicate {A = ℕ} 0 0 ≡ []
+    none = unfold replicate in refl
+    zero-times : (cl : ℕ) → 0 * cl ≡ 0
+    zero-times cl = omega
+
+pub elem-mid : (a : List Entry) (e : Entry) (r : List Entry) (k : ℕ) → length a ≡ k → get_elem? (a ++ (e ∷ r)) k ≡ Some e
+elem-mid [] e r k h = rw (sym h) refl
+elem-mid (x ∷ a) e r zero h = absurd (omega h)
+elem-mid (x ∷ a) e r (suc k) h = elem-mid a e r k (omega h)
+
+pub dropped-in : (old new : List ℕ) (g : Geometry) (d slot : ℕ) (b s b2 : List ℕ) (i k : ℕ) → dir_at old g d ≡ Ok b
+  → PlannedDrop b (eqb g.kind 32) k i s b2
+  → ((e : Entry) → get_elem? (entries b (eqb g.kind 32)) k ≡ Some e → e.at_index ≡ slot)
+  → dir_at new g d ≡ Ok (patch b (32 * i) s) → DroppedIn old new g d slot
+dropped-in old new g d slot b s b2 i k h P w n es q =
+  let e : es ≡ entries b (eqb g.kind 32) = entries-from old g d b es h q in
+  let n2 : dir_at new g d ≡ Ok b2 = n ∙ ap Ok (sym P.1) in
+  let D = P.2 in
+  let es2 : List Entry = entries b2 (eqb g.kind 32) in
+  let m : get_elem? (entries b (eqb g.kind 32)) k ≡ Some D.0 =
+    ap (λ v. get_elem? v k) D.1 ∙ elem-mid (take k es2) D.0 (drop k es2) k (grind (lengths, D.2)) in
+  rw e (es2, entries-of new g d b2 n2, (k, D.0, D.1, D.2, w D.0 m))
+
+pub resized-in : (old new : List ℕ) (g : Geometry) (d slot first size : ℕ) (b s b2 : List ℕ) (i k : ℕ) → dir_at old g d ≡ Ok b
+  → PlannedSize b (eqb g.kind 32) k first size i s b2
+  → ((e : Entry) → get_elem? (entries b (eqb g.kind 32)) k ≡ Some e → e.at_index ≡ slot)
+  → dir_at new g d ≡ Ok (patch b (32 * i) s) → ResizedIn old new g d slot first size
+resized-in old new g d slot first size b s b2 i k h P w n es q =
+  let e : es ≡ entries b (eqb g.kind 32) = entries-from old g d b es h q in
+  let n2 : dir_at new g d ≡ Ok b2 = n ∙ ap Ok (sym P.1) in
+  let D = P.2 in
+  let E : List Entry = entries b (eqb g.kind 32) in
+  let l : length (take k E) ≡ k = grind (lengths, ap length D.1) in
+  let m : get_elem? E k ≡ Some D.0 = ap (λ v. get_elem? v k) D.1 ∙ elem-mid (take k E) D.0 (drop (k + 1) E) k l in
+  rw e (entries b2 (eqb g.kind 32), entries-of new g d b2 n2, (k, D.0, D.1, w D.0 m, D.2))

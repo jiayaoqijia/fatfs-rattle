@@ -3,8 +3,10 @@
 
 //! Files: the cluster at a position, kept from one read to the next, and the bytes there.
 
+use crate::change::part;
 use crate::read::read_bytes;
 use crate::table::step;
+use crate::write::{copy_first, link_new, opened, put, roomy, take_free};
 use crate::{Device, Error, FileSystem, Geometry};
 use std::marker::Model;
 
@@ -55,6 +57,14 @@ pub fn start(first: u64, size: u64) -> File
     ensures { result ≡ specs.start first size }
 {
     File { first, size, pos: 0, known: false, at: 0, cur: 0 }
+}
+
+/// A file of `size` bytes at the chain from `first`, at its end.
+#[total]
+pub fn at_end(first: u64, size: u64) -> File
+    ensures { result ≡ record (specs.start first size) { pos = size } }
+{
+    File { first, size, pos: size, known: false, at: 0, cur: 0 }
 }
 
 /// Whether the search for the cluster at index `k` starts from the first cluster.
@@ -145,7 +155,137 @@ pub fn read<D: Device>(fs: &FileSystem<D>, f: &mut File, n: u64) -> Result<Vec<u
     Ok(b)
 }
 
+/// The cluster at index `k` of the file's chain, for a write there: if the chain ends just before `k`, a free cluster is
+/// taken and linked, and a file with no cluster gets its first one.
+#[total]
+fn place<D: Device>(fs: &mut FileSystem<D>, f: &mut File, k: u64) -> Result<u64, Error>
+    requires { specs.Tracks (D-Device.bytes fs.old.0) fs.old.1 f.old × specs.Roomy fs.old.1 }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures placed {
+        specs.Placed (D-Device.bytes fs.old.0) fs.old.1 (D-Device.faulty fs.old.0) f.old k result (D-Device.bytes fs.new.0) f.new
+    }
+    ensures kept { (c : _) → result ≡ Ok c → specs.Tracks (D-Device.bytes fs.new.0) fs.old.1 f.new }
+    ensures same { (f.new.size ≡ f.old.size) × (f.new.pos ≡ f.old.pos) }
+    ensures frame {
+        specs.Outside fs.old.1.fat_at (fs.old.1.fat_at + fs.old.1.copies * fs.old.1.copy_size)
+          (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0)
+    }
+{
+    opened(&*fs);
+    if f.first == 0 {
+        if k != 0 {
+            return Err(Error::Chain(0));
+        }
+        let m = match take_free(fs) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        };
+        f.first = m;
+        f.known = true;
+        f.at = 0;
+        f.cur = m;
+        return Ok(m);
+    }
+    if k == 0 || (f.known && f.at == k) {
+        return locate(&*fs, f, k);
+    }
+    let p = match locate(&*fs, f, k - 1) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let m = match step(&*fs, p) {
+        Ok(Some(m)) => m,
+        Ok(None) => match link_new(fs, p) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    f.known = true;
+    f.at = k;
+    f.cur = m;
+    Ok(m)
+}
+
+/// Writes from `data` at the file's position, up to the end of the cluster that the position is in, and gives how many
+/// bytes that was. The position moves past them, and the file grows if they go past its end.
+#[total]
+pub fn write<D: Device>(fs: &mut FileSystem<D>, f: &mut File, data: &[u8]) -> Result<u64, Error>
+    requires { specs.Tracks (D-Device.bytes fs.old.0) fs.old.1 f.old × (f.old.pos ≤ f.old.size) }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures written {
+        specs.Written (D-Device.bytes fs.old.0) fs.old.1 (D-Device.faulty fs.old.0) f.old data.now result
+          (D-Device.bytes fs.new.0) f.new
+    }
+    ensures spared { specs.Spared (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 f.old.first }
+    ensures kept { (n : _) → result ≡ Ok n → specs.Tracks (D-Device.bytes fs.new.0) fs.old.1 f.new × (f.new.pos ≤ f.new.size) }
+{
+    opened(&*fs);
+    let cl = fs.g.cluster;
+    let off = f.pos % cl;
+    let n = if (data.len() as u64) < cl - off { data.len() as u64 } else { cl - off };
+    if n == 0 {
+        return Ok(0);
+    }
+    if !roomy(&*fs) {
+        return Err(Error::SmallTable);
+    }
+    if f.pos > 4294967295 - n {
+        return Err(Error::TooBig);
+    }
+    let c = match place(fs, f, f.pos / cl) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    let part = copy_first(data, n as usize);
+    match put(fs, c, off, &part) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    f.pos += n;
+    if f.size < f.pos {
+        f.size = f.pos;
+    }
+    Ok(n)
+}
+
+/// Writes all of `data` at the file's position.
+#[total]
+pub fn write_all<D: Device>(fs: &mut FileSystem<D>, f: &mut File, data: &[u8]) -> Result<(), Error>
+    requires { specs.Usable (D-Device.bytes fs.old.0) fs.old.1 f.old }
+    ensures { (fs.new.1 ≡ fs.old.1) × (D-Device.faulty fs.new.0 ≡ D-Device.faulty fs.old.0) }
+    ensures written {
+        (u : _) → result ≡ Ok u
+          → specs.WrittenAll (D-Device.bytes fs.old.0) fs.old.1 f.old data.now (D-Device.bytes fs.new.0) f.new
+    }
+    ensures kept { (u : _) → result ≡ Ok u → specs.Usable (D-Device.bytes fs.new.0) fs.old.1 f.new }
+    ensures spared { specs.SparedAll (D-Device.bytes fs.old.0) (D-Device.bytes fs.new.0) fs.old.1 f.old }
+{
+    opened(&*fs);
+    let cl = fs.g.cluster as usize;
+    let mut i = 0;
+    while i < data.len() {
+        let left = data.len() - i;
+        let p = part(data, i, if left < cl { left } else { cl });
+        match write(fs, f, &p) {
+            Ok(n) => i += n as usize,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl File {
+    /// Forgets the cluster that the file keeps, for when the volume was changed other than through this file. The next
+    /// read or write follows the chain from its start.
+    #[total]
+    pub fn forget(&mut self)
+        ensures { self.new ≡ record self.old { known = false } }
+        ensures kept { (bs : List ℕ) (g : specs.Geometry) → specs.Tracks bs g self.new }
+    {
+        self.known = false;
+    }
+
     /// Moves to `pos`, or to the end if `pos` is past it, and gives the new position. The kept cluster stays, and a
     /// read after a move back starts from the first cluster again.
     #[total]
@@ -156,6 +296,14 @@ impl File {
     {
         self.pos = if pos < self.size { pos } else { self.size };
         self.pos
+    }
+
+    /// The first cluster, 0 for none.
+    #[total]
+    pub(crate) fn first(&self) -> u64
+        ensures { result ≡ self.now.first }
+    {
+        self.first
     }
 
     /// The position.

@@ -1,0 +1,459 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod Changing ⦃this_target : ThisTarget⦄ where
+
+-- Changes of a directory's bytes, a piece at a time.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.needs use
+    change-chain_put-loop-i-init-goal, change-chain_put-overflow_add-at-goal, change-chain_put-put-requires-goal,
+    change-chain_put-returns-in-Err-clause-only-goal, change-chain_put-loop-i-preserved-goal,
+    change-root_put-invariant_of-fs-goal, change-dir_put-returns-then-in_region-clause-done-goal,
+    change-dir_put-returns-then-in_region-clause-only-goal, change-dir_put-chain_put-requires-goal,
+    change-dir_put-returns-clause-done-goal, change-dir_put-returns-clause-only-goal,
+    change-zeros-loop-i-preserved-goal, change-grow_dir-overflow_sub-len-goal, change-grow_dir-in_bounds-value-goal,
+    change-grow_dir-returns-in-Err-2-clause-spared-goal, change-grow_dir-returns-in-Err-3-clause-spared-goal,
+    change-grow_dir-set_entry-requires-goal, change-grow_dir-returns-clause-done-goal,
+    change-grow_dir-returns-clause-spared-goal, change-free_list-loop-i-init-goal, change-free_list-set_entry-requires-goal,
+    change-free_list-loop-i-preserved-goal, change-free_list-returns-clause-done-goal,
+    edit-same_run-loop-k-preserved-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.fatfs.crate.proofs.Basics use elem-at
+from Rattle.fatfs.crate.proofs.Names use rep-snoc
+from Rattle.fatfs.crate.proofs.Writing use patch-none
+from Rattle.fatfs.specs.Boot use Geometry, Got, Sane, at
+from Rattle.fatfs.specs.Lemmas.Change use
+    count-drop, count-take, dir-grown, dir-spared, dir-spared-table, freed-more, freed-none, chain-sound, dir-clusters, dir-only-chain, dir-only-region, dir-put-chain, dir-region, window-patch, index-of, only-one, only-refl, only-trans, patch-on, piece, sound-size
+from Rattle.fatfs.specs.Lemmas.Data use bytes-length, spot, table-then-data
+from Rattle.fatfs.specs.Lemmas.Links use chain-links
+from Rattle.fatfs.specs.Lemmas.Store use data-others, got-ok, member, wrote-outside
+from Rattle.fatfs.specs.Lemmas.Writes use outside-refl, outside-trans, roomy-fits, sane-stays, volume-stays
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.types use Error
+from RattleGenerated.Prelude use Some
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, in_volume, raw
+from Rattle.fatfs.specs.Write use
+    DirSpared, Freed, OnlyIn, Opened, Outside, Sound, Stored, Taken, set_entry, dir_first, in_region, patch, put
+from native.List use get_elem?, get_or, get_or-drop, lengths, replicate, take-suc, take_of_length-le
+from native.Nat use mod-lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub change-chain_put-loop-i-init {𝓁} : change-chain_put-loop-i-init-goal {𝓁}
+change-chain_put-loop-i-init generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let cs : List ℕ = known.args.cs.now in
+  let l = bytes-length old g cs known.opened.ensures.opened.1 known.requires.0.0 in
+  ( omega, refl, refl, only-refl old g cs
+  , patch-none (bytes_of old g cs) known.args.s.now known.args.off (omega (l, known.requires.1)) )
+
+pub change-chain_put-overflow_add-at {𝓁} : change-chain_put-overflow_add-at-goal {𝓁}
+change-chain_put-overflow_add-at generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let z = sound-size g (length (generics.D-Device.bytes known.args.fs.old.0)) known.args.cs.now known.opened.ensures.opened.1 known.requires.0 in
+  omega (z, known.requires.1, known.loop-i-test.is, known.len.ensures.value)
+
+pub change-chain_put-put-requires {𝓁} : change-chain_put-put-requires-goal {𝓁}
+change-chain_put-put-requires generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let cl : g.cluster ≡ known.fields_of-fs-g.cluster =
+    ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is in
+  let s = known.opened.ensures.opened.1 in
+  let c512 : 512 ≤ g.cluster = grind (s.0, s.2, s.4) in
+  let k : ℕ = known.k.result in
+  let ek : k ≡ known.at.result / g.cluster = rw cl (known.k.is) in
+  let lt : known.at.result < length cs * g.cluster = omega (known.at.is, known.requires.1, known.loop-i-test.is, known.len.ensures.value) in
+  let lk : k < length cs = rw ek (index-of (length cs) g.cluster known.at.result (omega c512) lt) in
+  let m : 0 < length cs = omega lk in
+  let el : get_or cs k 0 ≡ known.element-cs.value = elem-at cs k known.element-cs.value known.element-cs.is in
+  let iv : in_volume g known.element-cs.value ≡ true = known.requires.0.0 known.element-cs.value (member cs k known.element-cs.value lk el) in
+  let eo : known.o.result ≡ known.at.result % g.cluster = rw cl known.o.is in
+  let om : known.o.result < g.cluster = rw eo (mod-lt known.at.result (omega c512)) in
+  let n : ℕ = known.if-left-cl.n in
+  let ln : (n ≤ length known.args.s.now - known.loop-i.i) × (n ≤ g.cluster - known.o.result) =
+    rw cl (grind (known.if-left-cl.branch, known.left.is, known.len-2.ensures.value)) in
+  let lp : length known.deref.result.now ≡ n =
+    ap length (known.deref.ensures.value ∙ known.part-p.ensures.value) ∙ grind (lengths, ln.0) in
+  rw I.1 (iv, omega (lp, ln, om))
+
+-- What one turn of the loop leaves.
+pub change-chain_put-returns-in-Err-clause-only {𝓁} : change-chain_put-returns-in-Err-clause-only-goal {𝓁}
+change-chain_put-returns-in-Err-clause-only generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x : List ℕ = generics.D-Device.bytes known.loop-i.fs.0 in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-put.new.0 in
+  let cl : g.cluster ≡ known.fields_of-fs-g.cluster =
+    ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is in
+  let s = known.opened.ensures.opened.1 in
+  let c512 : 512 ≤ g.cluster = grind (s.0, s.2, s.4) in
+  let k : ℕ = known.k.result in
+  let ek : k ≡ known.at.result / g.cluster = rw cl (known.k.is) in
+  let lt : known.at.result < length cs * g.cluster = omega (known.at.is, known.requires.1, known.loop-i-test.is, known.len.ensures.value) in
+  let lk : k < length cs = rw ek (index-of (length cs) g.cluster known.at.result (omega c512) lt) in
+  let c : ℕ = known.element-cs.value in
+  let el : get_or cs k 0 ≡ c = elem-at cs k c known.element-cs.is in
+  let D = subst (λ v. Outside (spot v c) (spot v c + v.cluster) x y) I.1 known.put.ensures.frame in
+  rw known.end-fs (only-trans old x y g cs I.3 (only-one x y g cs k c known.requires.0 lk el D))
+
+pub change-chain_put-loop-i-preserved {𝓁} : change-chain_put-loop-i-preserved-goal {𝓁}
+change-chain_put-loop-i-preserved generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let S : List ℕ = known.args.s.now in
+  let i : ℕ = known.loop-i.i in
+  let a : ℕ = known.at.result in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x : List ℕ = generics.D-Device.bytes known.loop-i.fs.0 in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-put.new.0 in
+  let cl : g.cluster ≡ known.fields_of-fs-g.cluster =
+    ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is in
+  let s = known.opened.ensures.opened.1 in
+  let c512 : 512 ≤ g.cluster = grind (s.0, s.2, s.4) in
+  let k : ℕ = known.k.result in
+  let ek : k ≡ a / g.cluster = rw cl (known.k.is) in
+  let li : i < length S = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let lt : a < length cs * g.cluster = omega (known.at.is, known.requires.1, li) in
+  let lk : k < length cs = rw ek (index-of (length cs) g.cluster a (omega c512) lt) in
+  let c : ℕ = known.element-cs.value in
+  let el : get_or cs k 0 ≡ c = elem-at cs k c known.element-cs.is in
+  let D = subst (λ v. Outside (spot v c) (spot v c + v.cluster) x y) I.1 known.put.ensures.frame in
+  let eo : known.o.result ≡ a % g.cluster = rw cl known.o.is in
+  let om : known.o.result < g.cluster = rw eo (mod-lt a (omega c512)) in
+  let n : ℕ = known.if-left-cl.n in
+  let ln : (n ≤ length S - i) × (n ≤ g.cluster - known.o.result) =
+    rw cl (grind (known.if-left-cl.branch, known.left.is, known.len-2.ensures.value)) in
+  let d : List ℕ = known.deref.result.now in
+  let ed : d ≡ take n (drop i S) = known.deref.ensures.value ∙ known.part-p.ensures.value in
+  let lp : length d ≡ n = ap length ed ∙ grind (lengths, ln.0) in
+  let sx : Sane g (length x) = subst (Sane g) (sym I.3.0) s in
+  let P = piece x g cs d a sx known.requires.0 lt (omega (lp, ln, om, eo)) in
+  let ey : y ≡ put x g (get_or cs (a / g.cluster) 0) (a % g.cluster) d =
+    known.put.ensures.done known.in-Ok.field-0 known.in-Ok.is
+      ∙ rw (I.1, sym eo, sym ek, el) refl in
+  let B : List ℕ = bytes_of old g cs in
+  let lB = bytes-length old g cs s known.requires.0.0 in
+  let ei : known.i.result ≡ i + n = known.i.is in
+  let by : bytes_of y g cs ≡ patch B known.args.off (take known.i.result S) =
+    ap (λ v. bytes_of v g cs) ey ∙ P ∙ ap (λ v. patch v a d) I.4
+      ∙ rw (known.at.is, ed) (patch-on B S known.args.off i n (omega (lB, known.requires.1)) (omega (ln, li)))
+      ∙ ap (λ v. patch B known.args.off (take v S)) (sym ei) in
+  ( omega (ei, ln, li), known.put.ensures.value.0 ∙ I.1, known.put.ensures.value.1 ∙ I.2
+  , only-trans old x y g cs I.3 (only-one x y g cs k c known.requires.0 lk el D), by )
+
+-- ---- Directories
+
+pub change-root_put-invariant_of-fs {𝓁} : change-root_put-invariant_of-fs-goal {𝓁}
+change-root_put-invariant_of-fs generics known =
+  let G = known.invariant_of-fs.good in
+  let g : Geometry = known.fields_of-fs.g in
+  let eg : known.args.fs.old.1 ≡ g = ap (λ x. x.1) known.fields_of-fs.is in
+  let x : List ℕ = generics.D-Device.bytes known.fields_of-fs.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-write_at.new in
+  let l : known.args.off + length known.args.s.now ≤ g.root_bytes =
+    subst (λ x. known.args.off + length known.args.s.now ≤ x.root_bytes) eg known.requires in
+  let o : known.o.result ≡ g.root_at + known.args.off = rw (known.o.is, known.fields_of-fs-g.is) refl in
+  let W = wrote-outside x y _ _ _ known.o.result known.args.s.now known.write_at-r.result
+    (omega (o, l, G.1.8, G.1.14, G.1.15)) known.write_at-r.ensures.value.1 in
+  let b : ℕ = known.o.result + length known.args.s.now in
+  record { good =
+    ( volume-stays x y g known.o.result b G.0 G.1.17 (omega (o, G.1.7)) W
+    , sane-stays x y g known.o.result b G.1 W
+    , known.size.ensures.small ) }
+
+pub change-dir_put-returns-then-in_region-clause-done {𝓁} : change-dir_put-returns-then-in_region-clause-done-goal {𝓁}
+change-dir_put-returns-then-in_region-clause-done generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let z = known.opened.ensures.opened.1 in
+  let h : in_region g known.args.d ≡ true = sym known.in_region.ensures.value ∙ known.if-in_region.is in
+  λ u b q k.
+    let eb : b ≡ take g.root_bytes (drop g.root_at old) = cc (sym k ∙ dir-region old g known.args.d h) in
+    let r = known.requires.unnamed-1 in
+    let er : r.0 ≡ b = cc (sym r.1 ∙ k) in
+    let lb : length b ≡ g.root_bytes = ap length eb ∙ grind (lengths, z.8, z.14, z.15) in
+    let l : known.args.off + length known.args.s.now ≤ g.root_bytes = omega (r.2, ap length er, lb) in
+    dir-region new g known.args.d h
+      ∙ ap Ok (ap (λ v. take g.root_bytes (drop g.root_at v)) (known.root_put.ensures.done u q)
+          ∙ window-patch old known.args.s.now g.root_at g.root_bytes known.args.off (omega (z.8, z.14, z.15)) l
+          ∙ ap (λ v. patch v known.args.off known.args.s.now) (sym eb))
+
+pub change-dir_put-returns-then-in_region-clause-only {𝓁} : change-dir_put-returns-then-in_region-clause-only-goal {𝓁}
+change-dir_put-returns-then-in_region-clause-only generics known =
+  dir-only-region (generics.D-Device.bytes known.args.fs.old.0) (generics.D-Device.bytes known.args.fs.new.0) known.args.fs.old.1 known.args.d
+    known.opened.ensures.opened.1 (sym known.in_region.ensures.value ∙ known.if-in_region.is) known.root_put.ensures.frame
+
+pub change-dir_put-chain_put-requires {𝓁} : change-dir_put-chain_put-requires-goal {𝓁}
+change-dir_put-chain_put-requires generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let h : in_region g known.args.d ≡ false = sym known.in_region.ensures.value ∙ known.if-in_region.is in
+  let C = subst (λ r. Got fl r (chain old g known.dir_first.result)) known.in-Ok.is known.chain.ensures.value in
+  let c : chain old g (dir_first g known.args.d) ≡ Ok known.in-Ok.field-0 =
+    ap (chain old g) (sym known.dir_first.ensures.value) ∙ got-ok fl known.in-Ok.field-0 _ C in
+  let ed : known.deref.result.now ≡ known.in-Ok.field-0 = known.deref.ensures.value in
+  let S = chain-sound old g (dir_first g known.args.d) known.in-Ok.field-0 c in
+  let r = known.requires.unnamed-1 in
+  let w = dir-clusters old g known.args.d r.0 h r.1 in
+  let ew : w.0 ≡ known.in-Ok.field-0 = cc (sym w.1 ∙ c) in
+  let lb = bytes-length old g w.0 known.opened.ensures.opened.1 (subst (Sound g) (sym ew) S).0 in
+  rw ed (S, omega (r.2, ap length w.2, lb, ap (λ v. length v * g.cluster) ew))
+
+pub change-dir_put-returns-clause-done {𝓁} : change-dir_put-returns-clause-done-goal {𝓁}
+change-dir_put-returns-clause-done generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let h : in_region g known.args.d ≡ false = sym known.in_region.ensures.value ∙ known.if-in_region.is in
+  let C = subst (λ r. Got fl r (chain old g known.dir_first.result)) known.in-Ok.is known.chain.ensures.value in
+  let c : chain old g (dir_first g known.args.d) ≡ Ok known.in-Ok.field-0 =
+    ap (chain old g) (sym known.dir_first.ensures.value) ∙ got-ok fl known.in-Ok.field-0 _ C in
+  let ed : known.deref.result.now ≡ known.in-Ok.field-0 = known.deref.ensures.value in
+  λ u b q k.
+    dir-put-chain old new g known.args.d known.args.off known.in-Ok.field-0 known.args.s.now b known.opened.ensures.opened.1
+      known.requires.room h c (subst (OnlyIn old new g) ed known.chain_put.ensures.only)
+      (subst (λ v. bytes_of new g v ≡ patch (bytes_of old g v) known.args.off known.args.s.now) ed (known.chain_put.ensures.done u q)) k
+
+pub change-dir_put-returns-clause-only {𝓁} : change-dir_put-returns-clause-only-goal {𝓁}
+change-dir_put-returns-clause-only generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let h : in_region g known.args.d ≡ false = sym known.in_region.ensures.value ∙ known.if-in_region.is in
+  let C = subst (λ r. Got fl r (chain old g known.dir_first.result)) known.in-Ok.is known.chain.ensures.value in
+  let c : chain old g (dir_first g known.args.d) ≡ Ok known.in-Ok.field-0 =
+    ap (chain old g) (sym known.dir_first.ensures.value) ∙ got-ok fl known.in-Ok.field-0 _ C in
+  dir-only-chain old new g known.args.d known.in-Ok.field-0 known.opened.ensures.opened.1 h c
+    (subst (OnlyIn old new g) known.deref.ensures.value known.chain_put.ensures.only)
+
+pub change-zeros-loop-i-preserved {𝓁} : change-zeros-loop-i-preserved-goal {𝓁}
+change-zeros-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let ei : known.i.result ≡ known.loop-i.i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, ei)
+  , known.push.ensures.value ∙ ap (λ x. x ++ (0 ∷ [])) I.1 ∙ rep-snoc known.loop-i.i
+      ∙ ap (λ k. replicate k 0) (omega ei) )
+
+-- The chain that the code read is the directory's, and it has a cluster.
+pub read-chain : (old : List ℕ) (g : Geometry) (fl : Bool) (d n : ℕ) (r : Result (List ℕ) Error) (cs : List ℕ)
+  → n ≡ dir_first g d → r ≡ Ok cs → Got fl r (chain old g n) → chain old g (dir_first g d) ≡ Ok cs
+read-chain old g fl d n r cs e q h =
+  ap (chain old g) (sym e) ∙ got-ok fl cs _ (subst (λ v. Got fl v (chain old g n)) q h)
+
+pub chain-some : (bs : List ℕ) (g : Geometry) (n : ℕ) (cs : List ℕ) → chain bs g n ≡ Ok cs → 1 ≤ length cs
+chain-some bs g n cs h = let w = chain-links bs g n cs h in omega (ap length w.1.1)
+
+pub change-grow_dir-overflow_sub-len {𝓁} : change-grow_dir-overflow_sub-len-goal {𝓁}
+change-grow_dir-overflow_sub-len generics known =
+  let c = read-chain (generics.D-Device.bytes known.args.fs.old.0) known.args.fs.old.1 (generics.D-Device.faulty known.args.fs.old.0)
+    known.args.d known.dir_first.result known.chain.result known.in-Ok.field-0 known.dir_first.ensures.value known.in-Ok.is
+    known.chain.ensures.value in
+  omega (known.len.ensures.value, chain-some (generics.D-Device.bytes known.args.fs.old.0) known.args.fs.old.1 (dir_first known.args.fs.old.1 known.args.d) known.in-Ok.field-0 c)
+
+pub change-grow_dir-in_bounds-value {𝓁} : change-grow_dir-in_bounds-value-goal {𝓁}
+change-grow_dir-in_bounds-value generics known =
+  let c = read-chain (generics.D-Device.bytes known.args.fs.old.0) known.args.fs.old.1 (generics.D-Device.faulty known.args.fs.old.0)
+    known.args.d known.dir_first.result known.chain.result known.in-Ok.field-0 known.dir_first.ensures.value known.in-Ok.is
+    known.chain.ensures.value in
+  omega (known.len.ensures.value, chain-some (generics.D-Device.bytes known.args.fs.old.0) known.args.fs.old.1 (dir_first known.args.fs.old.1 known.args.d) known.in-Ok.field-0 c, ap length known.deref.ensures.value)
+
+pub change-grow_dir-returns-in-Err-2-clause-spared {𝓁} : change-grow_dir-returns-in-Err-2-clause-spared-goal {𝓁}
+change-grow_dir-returns-in-Err-2-clause-spared generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  subst (λ y. DirSpared old y known.args.fs.old.1 known.args.d) (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (dir-spared-table old (generics.D-Device.bytes known.borrow-take_free.new.0) known.args.fs.old.1 known.args.d
+      known.opened.ensures.opened.1 known.take_free.ensures.frame)
+
+-- The device after the cluster was taken and filled: all but that cluster and the table is as it was.
+pub filled : (x0 x1 x2 : List ℕ) (g : Geometry) (m : ℕ) → Sane g (length x0) → in_volume g m ≡ true
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x0 x1 → Outside (spot g m) (spot g m + g.cluster) x1 x2
+  → (length x2 ≡ length x0) × ((i : ℕ) → g.root_at ≤ i → i < g.data_at → at x2 i ≡ at x0 i)
+    × ((x : ℕ) → in_volume g x ≡ true → x ≢ m → cluster_bytes x2 g x ≡ cluster_bytes x0 g x)
+filled x0 x1 x2 g m s i a b =
+  ( b.0 ∙ a.0, (λ j p q. b.1 j (inl (omega q)) ∙ a.1 j (inr (omega (p, s.20))))
+  , λ x j n. data-others x1 x2 g m x i j n b ∙ table-then-data x0 x1 g x s a )
+
+pub change-grow_dir-returns-in-Err-3-clause-spared {𝓁} : change-grow_dir-returns-in-Err-3-clause-spared-goal {𝓁}
+change-grow_dir-returns-in-Err-3-clause-spared generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let x0 : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x1 : List ℕ = generics.D-Device.bytes known.borrow-take_free.new.0 in
+  let x2 : List ℕ = generics.D-Device.bytes known.borrow-put.new.0 in
+  let m : ℕ = known.in-Ok-take_free.field-0 in
+  let T = subst (λ r. Taken x0 g (generics.D-Device.faulty known.args.fs.old.0) r x1) known.in-Ok-take_free.is known.take_free.ensures.value.2 in
+  let D = subst (λ v. Outside (spot v m) (spot v m + v.cluster) x1 x2) known.take_free.ensures.value.0 known.put.ensures.frame in
+  let F = filled x0 x1 x2 g m known.opened.ensures.opened.1 T.0 known.take_free.ensures.frame D in
+  subst (λ y. DirSpared x0 y g known.args.d) (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (dir-spared x0 x2 g known.args.d m T.1 F.0 F.1 F.2)
+
+pub change-grow_dir-set_entry-requires {𝓁} : change-grow_dir-set_entry-requires-goal {𝓁}
+change-grow_dir-set_entry-requires generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let x0 : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x1 : List ℕ = generics.D-Device.bytes known.borrow-take_free.new.0 in
+  let m : ℕ = known.in-Ok-take_free.field-0 in
+  let T = subst (λ r. Taken x0 g (generics.D-Device.faulty known.args.fs.old.0) r x1) known.in-Ok-take_free.is known.take_free.ensures.value.2 in
+  let c = read-chain x0 g (generics.D-Device.faulty known.args.fs.old.0) known.args.d known.dir_first.result known.chain.result
+    known.in-Ok.field-0 known.dir_first.ensures.value known.in-Ok.is known.chain.ensures.value in
+  let cs : List ℕ = known.in-Ok.field-0 in
+  let k = chain-some (generics.D-Device.bytes known.args.fs.old.0) known.args.fs.old.1 (dir_first known.args.fs.old.1 known.args.d) cs c in
+  let el : get_elem? cs (length cs - 1) ≡ Some known.element-value.value =
+    subst (λ v. get_elem? v (length cs - 1) ≡ Some known.element-value.value) known.deref.ensures.value
+      (ap (λ q. get_elem? known.deref.result.now (q - 1)) (sym known.len.ensures.value) ∙ known.element-value.is) in
+  let p : known.last.result ≡ get_or cs (length cs - 1) 0 = known.last.is ∙ sym (elem-at cs (length cs - 1) known.element-value.value el) in
+  let ip : in_volume g known.last.result ≡ true =
+    (chain-sound x0 g (dir_first g known.args.d) cs c).0 known.last.result (member cs (length cs - 1) known.last.result (omega k) (sym p)) in
+  let s = known.opened.ensures.opened.1 in
+  let a = roomy-fits g (length x0) known.last.result s known.requires.room ip in
+  let b = roomy-fits g (length x0) m s known.requires.room T.0 in
+  rw (known.put.ensures.value.0, known.take_free.ensures.value.0) (a.0, a.1, b.2)
+
+pub change-grow_dir-returns-clause-done {𝓁} : change-grow_dir-returns-clause-done-goal {𝓁}
+change-grow_dir-returns-clause-done generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let x0 : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x1 : List ℕ = generics.D-Device.bytes known.borrow-take_free.new.0 in
+  let x2 : List ℕ = generics.D-Device.bytes known.borrow-put.new.0 in
+  let x3 : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let m : ℕ = known.in-Ok-take_free.field-0 in
+  let T = subst (λ r. Taken x0 g fl r x1) known.in-Ok-take_free.is known.take_free.ensures.value.2 in
+  let c = read-chain x0 g fl known.args.d known.dir_first.result known.chain.result
+    known.in-Ok.field-0 known.dir_first.ensures.value known.in-Ok.is known.chain.ensures.value in
+  let cs : List ℕ = known.in-Ok.field-0 in
+  let el : get_elem? cs (length cs - 1) ≡ Some known.element-value.value =
+    subst (λ v. get_elem? v (length cs - 1) ≡ Some known.element-value.value) known.deref.ensures.value
+      (ap (λ q. get_elem? known.deref.result.now (q - 1)) (sym known.len.ensures.value) ∙ known.element-value.is) in
+  let p : known.last.result ≡ get_or cs (length cs - 1) 0 = known.last.is ∙ sym (elem-at cs (length cs - 1) known.element-value.value el) in
+  let h : in_region g known.args.d ≡ false = sym known.in_region.ensures.value ∙ known.if-in_region.is in
+  let g1 : known.borrow-take_free.new.1 ≡ g = known.take_free.ensures.value.0 in
+  let g2 : known.borrow-put.new.1 ≡ g = known.put.ensures.value.0 ∙ g1 in
+  let cz : known.fields_of-fs-g.cluster ≡ g.cluster =
+    sym (ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is) ∙ ap (λ x. x.cluster) g1 in
+  let ez : known.deref-2.result.now ≡ replicate g.cluster 0 =
+    known.deref-2.ensures.value ∙ known.zeros-z.ensures.value ∙ ap (λ k. replicate k 0) cz in
+  let e2 : x2 ≡ put x1 g m 0 (replicate g.cluster 0) =
+    known.put.ensures.done known.in-Ok-put.field-0 known.in-Ok-put.is ∙ rw (g1, ez) refl in
+  λ u q.
+    let K = subst (λ r. Stored x2 (generics.D-Device.log known.borrow-put.new.0) (generics.D-Device.faulty known.borrow-put.new.0) known.borrow-put.new.1
+      known.last.result m r x3 (generics.D-Device.log known.args.fs.new.0)) q known.set_entry.ensures.value.2 in
+    dir-grown x0 x1 x2 x3 g fl known.args.d m known.last.result cs known.opened.ensures.opened known.requires.room
+      known.opened-3.ensures.opened.2 h c T known.take_free.ensures.frame e2 p (K.0 ∙ rw g2 refl)
+
+pub change-grow_dir-returns-clause-spared {𝓁} : change-grow_dir-returns-clause-spared-goal {𝓁}
+change-grow_dir-returns-clause-spared generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let x0 : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x1 : List ℕ = generics.D-Device.bytes known.borrow-take_free.new.0 in
+  let x2 : List ℕ = generics.D-Device.bytes known.borrow-put.new.0 in
+  let x3 : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let m : ℕ = known.in-Ok-take_free.field-0 in
+  let T = subst (λ r. Taken x0 g (generics.D-Device.faulty known.args.fs.old.0) r x1) known.in-Ok-take_free.is known.take_free.ensures.value.2 in
+  let D = subst (λ v. Outside (spot v m) (spot v m + v.cluster) x1 x2) known.take_free.ensures.value.0 known.put.ensures.frame in
+  let s = known.opened.ensures.opened.1 in
+  let F = filled x0 x1 x2 g m s T.0 known.take_free.ensures.frame D in
+  let g2 : known.borrow-put.new.1 ≡ g = known.put.ensures.value.0 ∙ known.take_free.ensures.value.0 in
+  let O = subst (λ v. Outside v.fat_at (v.fat_at + v.copies * v.copy_size) x2 x3) g2 known.set_entry.ensures.frame in
+  let s2 : Sane g (length x2) = subst (Sane g) (sym F.0) s in
+  dir-spared x0 x3 g known.args.d m T.1 (O.0 ∙ F.0) (λ i a b. O.1 i (inr (omega (a, s.20))) ∙ F.1 i a b)
+    (λ x i n. table-then-data x2 x3 g x s2 O ∙ F.2 x i n)
+
+-- ---- Freeing
+
+pub change-free_list-loop-i-init {𝓁} : change-free_list-loop-i-init-goal {𝓁}
+change-free_list-loop-i-init generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let z : known.args.from - known.args.from ≡ 0 = omega in
+  ( omega, known.requires.room.1, refl, refl
+  , subst (λ k. Freed old old g (take k (drop known.args.from known.args.cs.now))) (sym z) (freed-none old g)
+  , outside-refl g.fat_at (g.fat_at + g.copies * g.copy_size) old )
+
+pub change-free_list-set_entry-requires {𝓁} : change-free_list-set_entry-requires-goal {𝓁}
+change-free_list-set_entry-requires generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let c : ℕ = known.element-cs.value in
+  let li : known.loop-i.i < length cs = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let ic : in_volume g c ≡ true = known.requires.unnamed-1 c (member cs known.loop-i.i c li (elem-at cs known.loop-i.i c known.element-cs.is)) in
+  let s : Sane g (length (generics.D-Device.bytes known.loop-i.fs.0)) = subst (λ v. Sane v (length (generics.D-Device.bytes known.loop-i.fs.0))) I.2 known.opened.ensures.opened.1 in
+  let a = roomy-fits g (length (generics.D-Device.bytes known.loop-i.fs.0)) c s known.requires.room.0 ic in
+  rw I.2 (a.0, a.1, omega)
+
+pub change-free_list-loop-i-preserved {𝓁} : change-free_list-loop-i-preserved-goal {𝓁}
+change-free_list-loop-i-preserved generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let c : ℕ = known.element-cs.value in
+  let i : ℕ = known.loop-i.i in
+  let f : ℕ = known.args.from in
+  let x0 : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let x : List ℕ = generics.D-Device.bytes known.loop-i.fs.0 in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-set_entry.new.0 in
+  let li : i < length cs = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let ec : get_or cs i 0 ≡ c = elem-at cs i c known.element-cs.is in
+  let ic : in_volume g c ≡ true = known.requires.unnamed-1 c (member cs i c li ec) in
+  let s : Sane g (length x) = subst (λ v. Sane v (length (generics.D-Device.bytes known.loop-i.fs.0))) I.2 known.opened.ensures.opened.1 in
+  let K = subst (λ r. Stored x (generics.D-Device.log known.loop-i.fs.0) (generics.D-Device.faulty known.loop-i.fs.0) known.loop-i.fs.1 c 0 r y
+    (generics.D-Device.log known.borrow-set_entry.new.0)) known.in-Ok.is known.set_entry.ensures.value.2 in
+  let ey : y ≡ set_entry x g c 0 = K.0 ∙ rw I.2 refl in
+  let D : List ℕ = drop f cs in
+  let a : List ℕ = take (i - f) D in
+  let ia : (z : ℕ) → 0 < count z a → in_volume g z ≡ true =
+    λ z k. known.requires.unnamed-1 z (count-drop z cs f (count-take z D (i - f) k)) in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let nx : take (known.i.result - f) D ≡ a ++ (c ∷ []) =
+    let e : known.i.result - f ≡ suc (i - f) = omega (ei, I.0) in
+    let ld : i - f < length D = grind (lengths, li, I.0) in
+    let q : get_or D (i - f) 0 ≡ c = get_or-drop f cs (i - f) 0 ∙ ap (λ k. get_or cs k 0) (omega I.0) ∙ ec in
+    ap (λ k. take k D) e ∙ take-suc D (i - f) 0 ld ∙ ap (λ v. a ++ (v ∷ [])) q in
+  let O = subst (λ v. Outside v.fat_at (v.fat_at + v.copies * v.copy_size) x y) I.2 known.set_entry.ensures.frame in
+  ( omega (ei, I.0), omega (ei, li), known.set_entry.ensures.value.0 ∙ I.2, known.set_entry.ensures.value.1 ∙ I.3
+  , rw (ey, nx) (freed-more x0 x g a c s known.opened.ensures.opened.2 known.requires.room.0 ia ic I.4)
+  , outside-trans g.fat_at (g.fat_at + g.copies * g.copy_size) x0 x y I.5 O )
+
+pub change-free_list-returns-clause-done {𝓁} : change-free_list-returns-clause-done-goal {𝓁}
+change-free_list-returns-clause-done generics known =
+  let I = known.loop-i.invariant in
+  let cs : List ℕ = known.args.cs.now in
+  let f : ℕ = known.args.from in
+  let e : length (drop f cs) ≤ known.loop-i.i - f = grind (lengths, known.loop-i-test.is, known.len.ensures.value) in
+  λ u q.
+    rw (ap (λ x. generics.D-Device.bytes x.0) known.end-fs)
+      (subst (λ v. Freed (generics.D-Device.bytes known.args.fs.old.0) (generics.D-Device.bytes known.loop-i.fs.0) known.args.fs.old.1 v)
+        (take_of_length-le (drop f cs) e) I.4)
+
+-- ---- Entries
+
+pub elem-drop {ℓ} : {A : Type ℓ} (l : List A) (i k : ℕ) → get_elem? (drop i l) k ≡ get_elem? l (i + k)
+elem-drop l zero k = let e : k ≡ 0 + k = omega in ap (λ v. get_elem? l v) e
+elem-drop [] (suc i) k = refl
+elem-drop (x ∷ xs) (suc i) k = let e : suc (i + k) ≡ suc i + k = omega in elem-drop xs i k ∙ ap (λ v. get_elem? (x ∷ xs) v) e
+
+pub edit-same_run-loop-k-preserved {𝓁} : edit-same_run-loop-k-preserved-goal {𝓁}
+edit-same_run-loop-k-preserved known =
+  let k : ℕ = known.loop-k.k in
+  let ek : known.k.result ≡ k + 1 = known.k.is in
+  let A = drop known.args.i known.args.a.now in
+  let B = drop known.args.j known.args.b.now in
+  let ea : get_elem? A k ≡ Some known.element-a.value = elem-drop known.args.a.now known.args.i k ∙ known.element-a.is in
+  let eb : get_elem? B k ≡ Some known.element-b.value = elem-drop known.args.b.now known.args.j k ∙ known.element-b.is in
+  let s = known.same.ensures.value known.if-not-same.is in
+  ( omega (known.loop-k-test.is, ek)
+  , rw ek (take_next A k ea ∙ rw (known.loop-k.invariant.1, s) refl ∙ sym (take_next B k eb)) )

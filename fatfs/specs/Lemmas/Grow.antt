@@ -1,0 +1,167 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the table says once a free cluster is the end of a chain, alone or linked after one that ended it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, at
+from Rattle.fatfs.specs.Lemmas.Files use along-in, along-some, along-zero
+from Rattle.fatfs.specs.Lemmas.Links use
+    Links, chain-links, count-append, count-cons, count-nil, count-self, links-chain, links-grow, links-once, links-one, links-stay,
+    links-used, step-end, step-leads, step-on, step-same
+from Rattle.fatfs.specs.Lemmas.Writes use
+    copies-outside, entry-length, kind-cases, patch-after, patch-before, patch-in, roomy-fits, sane-stays, set-other, set-outside, set-same,
+    slot-in, to_le-length
+from Rattle.fatfs.specs.Read use along
+from Rattle.fatfs.specs.Table use chain, in_volume, raw, step, top
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.specs.Write use
+    Bytes, Fits, Held, Opened, Outside, Roomy, entry_data, patch, set_copies, set_entry, slot_at, to_le, width
+from Rattle.fatfs.types use Chain, Error, Short
+from native.List use get_or, get_or-eq_default
+from native.Nat use mod-lt
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Bytes stay bytes
+
+pub to_le-bytes : (n v : ℕ) → Bytes (to_le n v)
+unfolding to_le
+to_le-bytes zero v i = omega
+to_le-bytes (suc n) v zero = omega
+to_le-bytes (suc n) v (suc i) = to_le-bytes n (v / 256) i
+
+pub patch-bytes : (bs d : List ℕ) (off : ℕ) → off ≤ length bs → Bytes bs → Bytes d → Bytes (patch bs off d)
+patch-bytes bs d off h b c i =
+  let w : (i < off) ⊎ (((off ≤ i) × (i < off + length d)) ⊎ (off + length d ≤ i)) = omega in
+  elim w [
+    inl l ↦ omega (patch-before bs d off i h l, b i)
+  | inr r ↦ elim r [
+      inl m ↦
+        let e : off + (i - off) ≡ i = omega m in
+        let q : at (patch bs off d) i ≡ at d (i - off) = ap (at (patch bs off d)) (sym e) ∙ patch-in bs d off (i - off) h (omega m) in
+        omega (q, c (i - off))
+    | inr l ↦ omega (patch-after bs d off i h l, b i) ] ]
+
+pub copies-bytes : (bs : List ℕ) (g : Geometry) (n v k : ℕ) → Sane g (length bs) → Fits g n → k ≤ g.copies → Bytes bs
+  → Bytes (set_copies bs g n v k)
+unfolding set_copies
+copies-bytes bs g n v zero s f h b = b
+copies-bytes bs g n v (suc c) s f h b =
+  let x : List ℕ = set_copies bs g n v c in
+  let i = slot-in g (length bs) n c s f (omega h) in
+  let l : length x ≡ length bs = (copies-outside bs g n v c s f (omega h)).0 in
+  patch-bytes x (entry_data x g n v (slot_at g n c)) (slot_at g n c) (omega (i, l)) (copies-bytes bs g n v c s f (omega h) b)
+    (to_le-bytes (width g) _)
+
+pub set-bytes : (bs : List ℕ) (g : Geometry) (n v : ℕ) → Sane g (length bs) → Fits g n → Bytes bs → Bytes (set_entry bs g n v)
+set-bytes bs g n v s f b = copies-bytes bs g n v g.copies s f omega b
+
+-- ---- The two changes
+
+-- A free cluster `m` made the end of a chain.
+abbrev pub Ended : List ℕ → List ℕ → Geometry → ℕ → Type 0
+Ended bs new g m =
+  (raw new g m ≡ top g) × (step new g m ≡ Ok none) × ((x : ℕ) → in_volume g x ≡ true → x ≢ m → raw new g x ≡ raw bs g x)
+
+pub ended : (bs : List ℕ) (g : Geometry) (m : ℕ) → Sane g (length bs) → Bytes bs → Roomy g → in_volume g m ≡ true
+  → Ended bs (set_entry bs g m (top g)) g m
+ended bs g m s b r i =
+  let f = roomy-fits g (length bs) m s r i in
+  let e : raw (set_entry bs g m (top g)) g m ≡ top g = set-same bs g m (top g) b s f.1 omega in
+  ( e
+  , step-end (set_entry bs g m (top g)) g (length bs) m s i e
+  , λ x j n. set-other bs g m (top g) x b s f.1 (roomy-fits g (length bs) x s r j).1 omega n )
+
+-- And linked after `l`.
+abbrev pub Joined : List ℕ → List ℕ → Geometry → ℕ → ℕ → Type 0
+Joined bs new g l m =
+  (step new g l ≡ Ok (some m)) × (step new g m ≡ Ok none)
+  × ((x : ℕ) → in_volume g x ≡ true → x ≢ m → x ≢ l → raw new g x ≡ raw bs g x)
+
+pub joined : (bs : List ℕ) (g : Geometry) (l m : ℕ) → Sane g (length bs) → Bytes bs → Roomy g → in_volume g l ≡ true
+  → in_volume g m ≡ true → l ≢ m → Joined bs (set_entry (set_entry bs g m (top g)) g l m) g l m
+joined bs g l m s b r il im n =
+  let fl = roomy-fits g (length bs) l s r il in
+  let fm = roomy-fits g (length bs) m s r im in
+  let x : List ℕ = set_entry bs g m (top g) in
+  let o = set-outside bs g m (top g) s fm.1 in
+  let sx : Sane g (length x) = subst (Sane g) (sym o.0) s in
+  let bx : Bytes x = set-bytes bs g m (top g) s fm.1 b in
+  let E = ended bs g m s b r im in
+  let new : List ℕ = set_entry x g l m in
+  let rl : raw new g l ≡ m = set-same x g l m bx sx fl.1 fm.2 in
+  let nm : m ≢ l = λ q. n (sym q) in
+  let rm : raw new g m ≡ top g = set-other x g l m m bx sx fl.1 fm.1 fm.2 nm ∙ E.0 in
+  ( step-on new g (length bs) l m s il im rl
+  , step-end new g (length bs) m s im rm
+  , λ y j p q. set-other x g l m y bx sx fl.1 (roomy-fits g (length bs) y s r j).1 fm.2 q ∙ E.2 y j p )
+
+-- ---- What a chain is afterwards
+
+pub free-breaks : (bs : List ℕ) (g : Geometry) (x : ℕ) → raw bs g x ≡ 0 → step bs g x ≡ Err (Chain x)
+free-breaks bs g x z = go (eqb g.kind 12) (eqb g.kind 16) (eqb g.kind 32) refl refl refl
+  where
+    go : (a b c : Bool) → eqb g.kind 12 ≡ a → eqb g.kind 16 ≡ b → eqb g.kind 32 ≡ c → step bs g x ≡ Err (Chain x)
+    go a b c p q r = grind (z, p, q, r)
+
+-- A step along a chain does not look at a free cluster or at the chain's end, so it is the same when only those change.
+pub along-stays : (bs new : List ℕ) (g : Geometry) (n k c : ℕ) → in_volume g n ≡ true
+  → ((x y : ℕ) → in_volume g x ≡ true → step bs g x ≡ Ok (some y) → raw new g x ≡ raw bs g x)
+  → along bs g n k ≡ Ok c → along new g n k ≡ Ok c
+along-stays bs new g n zero c i e h = along-zero new g n ∙ sym (along-zero bs g n) ∙ h
+along-stays bs new g n (suc k) c i e h = go (λ m j p. along-stays bs new g m k c j e p) (step bs g n) refl h
+  where
+    unfolding_along : (r : Result (Option ℕ) Error) → step bs g n ≡ r
+      → along bs g n (suc k) ≡ elim r [ Err x ↦ Err x | Ok o ↦ elim o [ none ↦ Err (Short n) | some m ↦ along bs g m k ] ]
+    unfolding_along r q = unfold along in rw q refl
+    go : ((m : ℕ) → in_volume g m ≡ true → along bs g m k ≡ Ok c → along new g m k ≡ Ok c)
+      → (r : Result (Option ℕ) Error) → step bs g n ≡ r → along bs g n (suc k) ≡ Ok c → along new g n (suc k) ≡ Ok c
+    go ih (Err x) q p = absurd (cc (unfolding_along (Err x) q, p))
+    go ih (Ok none) q p = absurd (cc (unfolding_along (Ok none) q, p))
+    go ih (Ok (some m)) q p =
+      along-some new g n k m (step-same bs new g n (e n m i q) ∙ q)
+        ∙ ih m (step-leads bs g n m q).1 (sym (along-some bs g n k m q) ∙ p)
+
+pub along-next : (bs : List ℕ) (g : Geometry) (n k c m : ℕ) → along bs g n k ≡ Ok c → step bs g c ≡ Ok (some m)
+  → along bs g n (suc k) ≡ Ok m
+along-next bs g n zero c m h q =
+  let e : n ≡ c = cc (along-zero bs g n, h) in
+  along-some bs g n 0 m (ap (step bs g) e ∙ q) ∙ along-zero bs g m
+along-next bs g n (suc k) c m h q = go (λ y p. along-next bs g y k c m p q) (step bs g n) refl
+  where
+    look : (r : Result (Option ℕ) Error) → step bs g n ≡ r
+      → along bs g n (suc k) ≡ elim r [ Err x ↦ Err x | Ok o ↦ elim o [ none ↦ Err (Short n) | some y ↦ along bs g y k ] ]
+    look r e = unfold along in rw e refl
+    go : ((y : ℕ) → along bs g y k ≡ Ok c → along bs g y (suc k) ≡ Ok m)
+      → (r : Result (Option ℕ) Error) → step bs g n ≡ r → along bs g n (suc (suc k)) ≡ Ok m
+    go ih (Err x) e = absurd (cc (look (Err x) e, h))
+    go ih (Ok none) e = absurd (cc (look (Ok none) e, h))
+    go ih (Ok (some y)) e = along-some bs g n (suc k) y e ∙ ih y (sym (along-some bs g n k y e) ∙ h)
+
+-- The cluster that `along` reaches is the one at its index in the chain.
+pub along-index : (bs : List ℕ) (g : Geometry) (n : ℕ) (t : List ℕ) (k c : ℕ) → Links bs g (n ∷ t) → along bs g n k ≡ Ok c
+  → (k < length (n ∷ t)) × (get_or (n ∷ t) k 0 ≡ c)
+unfolding Links along
+along-index bs g n t zero c h p = (omega, cc p)
+along-index bs g n [] (suc k) c h p = 
+  let t : along bs g n (suc k) ≡ Err (Short n) = rw h refl in absurd (cc (t, p))
+along-index bs g n (y ∷ r) (suc k) c h p =
+  let q : along bs g y k ≡ Ok c = sym (along-some bs g n k y h.0) ∙ p in
+  let w = along-index bs g y r k c h.1 q in
+  (omega w.0, w.1)
+
+-- At the chain's end the index is the last one.
+pub end-last : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (k c : ℕ) → Links bs g cs → k < length cs → get_or cs k 0 ≡ c
+  → step bs g c ≡ Ok none → (a : List ℕ) × (cs ≡ a ++ (c ∷ [])) × (length a ≡ k)
+unfolding Links
+end-last bs g [] k c h l e q = absurd h
+end-last bs g (x ∷ []) zero c h l e q = ([], rw e refl, refl)
+end-last bs g (x ∷ []) (suc k) c h l e q = absurd (omega l)
+end-last bs g (x ∷ (y ∷ r)) zero c h l e q = let z : x ≡ c = e in absurd (cc (h.0, z, q))
+end-last bs g (x ∷ (y ∷ r)) (suc k) c h l e q =
+  let w = end-last bs g (y ∷ r) k c h.1 (omega l) e q in
+  (x ∷ w.0, ap (λ v. x ∷ v) w.1, omega w.2)

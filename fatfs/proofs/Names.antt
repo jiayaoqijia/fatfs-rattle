@@ -12,6 +12,10 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], false, inl, inr, true, cond, drop, eqb, leb, length, ltb, not, refl, take, ℕ, ◌%◌, ◌&&◌, ◌*◌,
     ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, drop_next
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.fatfs.specs.Edit use all_dots
+from native.List use drop_of_length-le
+from Rattle.fatfs.types use Error
 from Rattle.fatfs.crate.needs use
     dir-trimmed-loop-i-preserved-goal, dir-trimmed-returns-goal, dir-unpadded-loop-i-preserved-goal,
     dir-unpadded-returns-goal, dir-zeros-loop-i-preserved-goal, read-zero_bytes-loop-i-preserved-goal, dir-utf8-returns-goal,
@@ -23,7 +27,8 @@ from Rattle.fatfs.crate.needs use
     dir-short_name-returns-goal, dir-put_units-loop-m-init-goal,
     dir-utf16-loop-fuel-preserved-goal, dir-utf16-returns-goal, dir-entries-returns-then-stop-goal,
     dir-entries-loop-fuel-preserved-goal, dir-entries-loop-fuel-preserved-2-goal, dir-entries-loop-fuel-preserved-3-goal,
-    dir-entries-returns-goal
+    dir-entries-returns-goal, dir-find_at-returns-then-matches-goal, dir-find_at-loop-i-preserved-goal,
+    dir-only_dots-returns-then-not-is_dot-goal, dir-only_dots-loop-i-preserved-goal, dir-only_dots-returns-goal
 from Rattle.fatfs.specs.Boot use at
 from Rattle.fatfs.crate.proofs.Paths use len-zero, parts-byte, parts-cut, parts-end, parts-end-empty, parts-skip, drop-past, find-hit, find-skip, same-len, same-nil, same-step-false, same-step-true, upper-length, upper-nil
 from Rattle.fatfs.specs.Read use parts, parts_from, brief, find, matches, same_bytes
@@ -476,6 +481,39 @@ dir-find-returns-then-matches known =
   let a3 = ap (λ x. x.size) known.fields_of-es-3.is in
   sym (g ∙ rw (a1, a2, a3) refl)
 
+abbrev pub brief4 : Result Entry Error → Result (ℕ × ℕ × ℕ × ℕ) Error
+brief4 r = elim r [ Err x ↦ Err x | Ok x ↦ Ok (x.attrs, x.first, x.size, x.at_index) ]
+
+pub dir-find_at-loop-i-preserved {𝓁} : dir-find_at-loop-i-preserved-goal {𝓁}
+dir-find_at-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let i : ℕ = known.loop-i.i in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ false =
+    elim known.not-then-not-is_dot.branch [
+      inl way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is) refl
+    | inr way ↦ rw (← known.is_dot.ensures.value, way.if-not-is_dot.is, ← way.matches.ensures.value, way.if-matches.is) refl ] in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, ei)
+  , I.1 ∙ find-skip es part i e known.element-es.is c ∙ ap (λ k. find (drop k es) part) (sym ei) )
+
+pub dir-find_at-returns-then-matches {𝓁} : dir-find_at-returns-then-matches-goal {𝓁}
+dir-find_at-returns-then-matches known =
+  let I = known.loop-i.invariant in
+  let es = known.args.es.now in
+  let part : List ℕ = known.args.part.now in
+  let e = known.element-es.value in
+  let c : (not (is_dot e) && matches e part) ≡ true =
+    rw (← known.is_dot.ensures.value, known.if-not-is_dot.is, ← known.matches.ensures.value, known.if-matches.is) refl in
+  let g = ap brief4 (I.1 ∙ find-hit es part known.loop-i.i e known.element-es.is c) in
+  let a1 = ap (λ x. x.attrs) known.fields_of-es.is in
+  let a2 = ap (λ x. x.first) known.fields_of-es-2.is in
+  let a3 = ap (λ x. x.size) known.fields_of-es-3.is in
+  let a4 = ap (λ x. x.at_index) known.fields_of-es-4.is in
+  sym (g ∙ rw (a1, a2, a3, a4) refl)
+
 pub read-parts-loop-i-preserved {𝓁} : read-parts-loop-i-preserved-goal {𝓁}
 read-parts-loop-i-preserved known =
   let I = known.loop-i.invariant in
@@ -528,3 +566,30 @@ read-parts-returns known =
   let z : length known.loop-i.cur ≢ 0 = λ e. known.if-len-eq0-2.is (known.len-3.ensures.value ∙ e) in
   let h : length p ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
   known.push-3.ensures.value ∙ ap (λ x. known.loop-i.out ++ x) (sym (parts-end p known.loop-i.cur known.loop-i.i h z)) ∙ I.3
+
+pub dots-from : (es : List Entry) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e
+  → all_dots (drop i es) ≡ (is_dot e && all_dots (drop (i + 1) es))
+dots-from es i e h = ap all_dots (drop_next es i h) ∙ one
+  where
+    one : all_dots (e ∷ drop (i + 1) es) ≡ (is_dot e && all_dots (drop (i + 1) es))
+    one = unfold all_dots in refl
+
+pub dir-only_dots-returns-then-not-is_dot {𝓁} : dir-only_dots-returns-then-not-is_dot-goal {𝓁}
+dir-only_dots-returns-then-not-is_dot known =
+  let d = dots-from known.args.es.now known.loop-i.i known.element-es.value known.element-es.is in
+  sym (known.loop-i.invariant.1 ∙ d ∙ rw (sym known.is_dot.ensures.value ∙ known.if-not-is_dot.is) refl)
+
+pub dir-only_dots-loop-i-preserved {𝓁} : dir-only_dots-loop-i-preserved-goal {𝓁}
+dir-only_dots-loop-i-preserved known =
+  let d = dots-from known.args.es.now known.loop-i.i known.element-es.value known.element-es.is in
+  ( omega (known.loop-i-test.is, known.len.ensures.value, known.i.is)
+  , known.loop-i.invariant.1 ∙ d ∙ rw (sym known.is_dot.ensures.value ∙ known.if-not-is_dot.is) refl
+      ∙ ap (λ k. all_dots (drop k known.args.es.now)) (sym known.i.is) )
+
+pub dir-only_dots-returns {𝓁} : dir-only_dots-returns-goal {𝓁}
+dir-only_dots-returns known =
+  let e : length known.args.es.now ≤ known.loop-i.i = omega (known.loop-i-test.is, known.len.ensures.value) in
+  sym (known.loop-i.invariant.1 ∙ ap all_dots (drop_of_length-le known.args.es.now e) ∙ none)
+  where
+    none : all_dots [] ≡ true
+    none = unfold all_dots in refl

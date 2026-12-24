@@ -4,12 +4,12 @@
     "name": "jiayaoqijia",
     "url": "https://github.com/jiayaoqijia"
   },
-  "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read with proofs, for Rattle.",
+  "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read and written with proofs, for Rattle.",
   "plugins": [
     {
       "name": "fatfs-rattle",
       "source": "./",
-      "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read with proofs, for Rattle."
+      "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read and written with proofs, for Rattle."
     }
   ]
 }

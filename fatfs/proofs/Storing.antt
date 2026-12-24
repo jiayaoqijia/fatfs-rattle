@@ -1,0 +1,380 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod Storing ⦃this_target : ThisTarget⦄ where
+
+-- Writing in a file: finding the place, taking a cluster if the chain ends there, and putting the bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, inl, inr, leb, length, ltb, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.needs use
+    file-place-returns-then-first-eq0-clause-placed-goal, file-place-returns-then-first-eq0-clause-kept-goal,
+    file-place-returns-then-at-k-clause-placed-goal, file-place-returns-in-Err-2-clause-placed-goal, file-place-step-requires-goal,
+    file-place-link_new-requires-goal, file-place-returns-clause-placed-goal, file-place-returns-clause-kept-goal,
+    file-write-returns-then-n-eq0-clause-written-goal, file-write-returns-in-Err-clause-spared-goal,
+    file-write-returns-in-Err-2-clause-spared-goal, file-write-returns-clause-written-goal, file-write-returns-clause-spared-goal,
+    file-write-returns-clause-kept-goal, write-put-write_at-r-requires-goal, write-put-invariant_of-fs-goal,
+    write-put-returns-clause-frame-goal, file-write_all-returns-in-Err-clause-spared-goal, file-write_all-loop-i-init-goal, file-write_all-loop-i-preserved-goal
+from Rattle.fatfs.specs.Boot use Geometry, Got, Sane
+from Rattle.fatfs.specs.Lemmas.Data use spot
+from Rattle.fatfs.specs.Lemmas.Files use along-in, along-zero, fits
+from Rattle.fatfs.specs.Lemmas.Grow use along-next
+from Rattle.fatfs.specs.Lemmas.Links use in-range
+from Rattle.fatfs.specs.Lemmas.Store use
+    data-table, from-locate, from-locate-err, got-ok, located, placed-first, placed-link, placed-there, spared-put, spared-table,
+    tracks-at, tracks-data, tracks-first, spared-next, spared-start, written-next, written-none, written-ok, written-start, wrote-outside
+from Rattle.fatfs.specs.Lemmas.Writes use outside-wider, sane-stays, volume-stays
+from Rattle.fatfs.specs.Read use File, along, cluster_at
+from Rattle.fatfs.specs.Table use in_volume, raw, step
+from Rattle.fatfs.specs.Write use Linked, Outside, Placed, Roomy, Spared, SparedAll, Taken, Usable, Written, WrittenAll, put
+from native.List use drop, length-take_of_le, lengths
+from Rattle.fatfs.types use Error
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The place
+
+pub file-place-returns-then-first-eq0-clause-placed {𝓁} : file-place-returns-then-first-eq0-clause-placed-goal {𝓁}
+file-place-returns-then-first-eq0-clause-placed generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let T = subst (λ r. Taken old g fl r new) known.in-Ok.is known.take_free.ensures.value.2 in
+  placed-first old new g fl known.args.f.old known.args.f.new known.args.k known.in-Ok.field-0 known.opened.ensures.opened
+    known.requires.1 (ap (λ x. x.first) known.fields_of-f.is ∙ known.if-first-eq0.is) known.if-k-ne0.is
+    (ap (λ x. x.first) known.end-f) T
+
+pub file-place-returns-then-first-eq0-clause-kept {𝓁} : file-place-returns-then-first-eq0-clause-kept-goal {𝓁}
+file-place-returns-then-first-eq0-clause-kept generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let T = subst (λ r. Taken old g fl r new) known.in-Ok.is known.take_free.ensures.value.2 in
+  λ c q. tracks-first new g known.args.f.new known.in-Ok.field-0 T.0 (ap (λ x. x.first) known.end-f)
+    (ap (λ x. x.at) known.end-f) (ap (λ x. x.cur) known.end-f)
+
+pub file-place-returns-then-at-k-clause-placed {𝓁} : file-place-returns-then-at-k-clause-placed-goal {𝓁}
+file-place-returns-then-at-k-clause-placed generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  subst (λ y. Placed old g fl known.args.f.old known.args.k known.locate.result y known.args.f.new)
+    (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (from-locate old g fl known.args.f.old known.args.f.new known.args.k known.locate.result known.locate.ensures.value
+      known.locate.ensures.same.0)
+
+pub file-place-returns-in-Err-2-clause-placed {𝓁} : file-place-returns-in-Err-2-clause-placed-goal {𝓁}
+file-place-returns-in-Err-2-clause-placed generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let n : ℕ = known.args.f.old.first in
+  let G = subst (λ r. Got fl r (cluster_at old g n (known.args.k - 1))) known.in-Err-locate.is known.locate-2.ensures.value in
+  subst (λ y. Placed old g fl known.args.f.old known.args.k (Err known.in-Err-locate.field-0) y known.args.f.new)
+    (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (from-locate-err old g fl known.args.f.old known.args.f.new n (known.args.k - 1) known.args.k known.in-Err-locate.field-0 G)
+
+pub file-place-step-requires {𝓁} : file-place-step-requires-goal {𝓁}
+file-place-step-requires generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let n : ℕ = known.args.f.old.first in
+  let p : ℕ = known.in-Ok-locate.field-0 in
+  let G = subst (λ r. Got fl r (cluster_at old g n (known.args.k - 1))) known.in-Ok-locate.is known.locate-2.ensures.value in
+  let L = located old g n (known.args.k - 1) p (got-ok fl p _ G) in
+  let r = in-range g p (along-in old g n (known.args.k - 1) p L.0 L.1) in
+  omega (r, known.opened.ensures.opened.1.12)
+
+pub file-place-link_new-requires {𝓁} : file-place-link_new-requires-goal {𝓁}
+file-place-link_new-requires generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let n : ℕ = known.args.f.old.first in
+  let p : ℕ = known.in-Ok-locate.field-0 in
+  let G = subst (λ r. Got fl r (cluster_at old g n (known.args.k - 1))) known.in-Ok-locate.is known.locate-2.ensures.value in
+  let L = located old g n (known.args.k - 1) p (got-ok fl p _ G) in
+  (known.requires.1, along-in old g n (known.args.k - 1) p L.0 L.1)
+
+pub file-place-returns-clause-placed {𝓁} : file-place-returns-clause-placed-goal {𝓁}
+file-place-returns-clause-placed generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let f : File = known.args.f.old in
+  let f2 : File = known.args.f.new in
+  let k : ℕ = known.args.k in
+  let p : ℕ = known.in-Ok-locate.field-0 in
+  let G = subst (λ r. Got fl r (cluster_at old g f.first (k - 1))) known.in-Ok-locate.is known.locate-2.ensures.value in
+  let L = located old g f.first (k - 1) p (got-ok fl p _ G) in
+  let St = subst (λ r. Got fl r (step old g p)) known.in-Ok-step.is known.step.ensures.value in
+  let st : step old g p ≡ Ok known.in-Ok-step.field-0 = got-ok fl known.in-Ok-step.field-0 _ St in
+  let e : f2.first ≡ f.first =
+    ap (λ x. x.first) known.end-f ∙ sym (ap (λ x. x.first) known.fields_of-f-2.is) ∙ known.locate-2.ensures.same.0 in
+  let kp : 1 ≤ k = omega known.if-k-eq0.is in
+  let ks : suc (k - 1) ≡ k = omega kp in
+  elim known.match-step-in-Ok.branch [
+    inl way ↦
+      let m : ℕ = way.in-Some.field-0 in
+      let a : along old g f.first k ≡ Ok m =
+        ap (along old g f.first) (sym ks) ∙ along-next old g f.first (k - 1) p m L.1 (st ∙ ap Ok way.in-Some.is) in
+      let P = placed-there old g fl f f2 k m L.0 a e in
+      subst (λ y. Placed old g fl f k (Ok known.match-step-in-Ok.m) y f2) (ap (λ x. generics.D-Device.bytes x.0) (sym way.end-fs))
+        (subst (λ y. Placed old g fl f k (Ok y) old f2) (sym way.m-is) P)
+  | inr way ↦
+      let m : ℕ = way.in-Ok-link_new.field-0 in
+      let K = subst (λ r. Linked old g fl p r new) way.in-Ok-link_new.is way.link_new.ensures.value.2 in
+      let P = placed-link old new g fl f f2 k p m known.opened.ensures.opened known.requires.1 L.0 kp L.1
+        (st ∙ ap Ok way.in-None.is) K e in
+      subst (λ y. Placed old g fl f k (Ok y) new f2) (sym way.m-is) P.0 ]
+
+pub file-place-returns-clause-kept {𝓁} : file-place-returns-clause-kept-goal {𝓁}
+file-place-returns-clause-kept generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let f : File = known.args.f.old in
+  let f2 : File = known.args.f.new in
+  let k : ℕ = known.args.k in
+  let p : ℕ = known.in-Ok-locate.field-0 in
+  let G = subst (λ r. Got fl r (cluster_at old g f.first (k - 1))) known.in-Ok-locate.is known.locate-2.ensures.value in
+  let L = located old g f.first (k - 1) p (got-ok fl p _ G) in
+  let St = subst (λ r. Got fl r (step old g p)) known.in-Ok-step.is known.step.ensures.value in
+  let st : step old g p ≡ Ok known.in-Ok-step.field-0 = got-ok fl known.in-Ok-step.field-0 _ St in
+  let e : f2.first ≡ f.first =
+    ap (λ x. x.first) known.end-f ∙ sym (ap (λ x. x.first) known.fields_of-f-2.is) ∙ known.locate-2.ensures.same.0 in
+  let kp : 1 ≤ k = omega known.if-k-eq0.is in
+  let ks : suc (k - 1) ≡ k = omega kp in
+  let ea : f2.at ≡ k = ap (λ x. x.at) known.end-f in
+  let ec : f2.cur ≡ known.match-step-in-Ok.m = ap (λ x. x.cur) known.end-f in
+  λ c q. elim known.match-step-in-Ok.branch [
+    inl way ↦
+      let m : ℕ = way.in-Some.field-0 in
+      let a : along old g f.first k ≡ Ok m =
+        ap (along old g f.first) (sym ks) ∙ along-next old g f.first (k - 1) p m L.1 (st ∙ ap Ok way.in-Some.is) in
+      let b : along new g f.first k ≡ Ok m = ap (λ x. along (generics.D-Device.bytes x.0) g f.first k) way.end-fs ∙ a in
+      tracks-at new g f2 f.first k m L.0 b e ea (ec ∙ way.m-is)
+  | inr way ↦
+      let m : ℕ = way.in-Ok-link_new.field-0 in
+      let K = subst (λ r. Linked old g fl p r new) way.in-Ok-link_new.is way.link_new.ensures.value.2 in
+      let P = placed-link old new g fl f f2 k p m known.opened.ensures.opened known.requires.1 L.0 kp L.1
+        (st ∙ ap Ok way.in-None.is) K e in
+      tracks-at new g f2 f.first k m L.0 P.1 e ea (ec ∙ way.m-is) ]
+
+-- ---- Bytes in one cluster
+
+pub write-put-write_at-r-requires {𝓁} : write-put-write_at-r-requires-goal {𝓁}
+write-put-write_at-r-requires generics known =
+  let G = known.invariant_of-fs.good in
+  let g : Geometry = known.fields_of-fs.g in
+  let eg : known.args.fs.old.1 ≡ g = ap (λ x. x.1) known.fields_of-fs.is in
+  let i : in_volume g known.args.c ≡ true = subst (λ x. in_volume x known.args.c ≡ true) eg known.requires.0 in
+  let r = in-range g known.args.c i in
+  let f = fits g (length (generics.D-Device.bytes known.fields_of-fs.dev)) known.args.c G.1 r.0 r.1 in
+  let l : known.args.off + length known.args.d.now ≤ g.cluster = subst (λ x. known.args.off + length known.args.d.now ≤ x.cluster) eg known.requires.1 in
+  let o : known.o.result ≡ spot g known.args.c + known.args.off = rw (known.o.is, known.fields_of-fs-g.is) refl in
+  omega (o, f, l)
+
+-- The write stays in the cluster.
+pub write-put-returns-clause-frame {𝓁} : write-put-returns-clause-frame-goal {𝓁}
+write-put-returns-clause-frame generics known =
+  let G = known.invariant_of-fs.good in
+  let g : Geometry = known.fields_of-fs.g in
+  let eg : known.args.fs.old.1 ≡ g = ap (λ x. x.1) known.fields_of-fs.is in
+  let eo : known.args.fs.old.0 ≡ known.fields_of-fs.dev = ap (λ x. x.0) known.fields_of-fs.is in
+  let en : known.args.fs.new.0 ≡ known.borrow-write_at.new = ap (λ x. x.0) known.end-fs in
+  let i : in_volume g known.args.c ≡ true = subst (λ x. in_volume x known.args.c ≡ true) eg known.requires.0 in
+  let r = in-range g known.args.c i in
+  let x : List ℕ = generics.D-Device.bytes known.fields_of-fs.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-write_at.new in
+  let f = fits g (length x) known.args.c G.1 r.0 r.1 in
+  let l : known.args.off + length known.args.d.now ≤ g.cluster = subst (λ x. known.args.off + length known.args.d.now ≤ x.cluster) eg known.requires.1 in
+  let o : known.o.result ≡ spot g known.args.c + known.args.off = rw (known.o.is, known.fields_of-fs-g.is) refl in
+  let W = wrote-outside x y _ _ _ known.o.result known.args.d.now known.write_at-r.result (omega (o, f, l)) known.write_at-r.ensures.value.1 in
+  let D : Outside (spot g known.args.c) (spot g known.args.c + g.cluster) x y =
+    outside-wider known.o.result (known.o.result + length known.args.d.now) (spot g known.args.c) (spot g known.args.c + g.cluster) x y
+      (omega o) (omega (o, l)) W in
+  rw (eg, eo, en) D
+
+pub write-put-invariant_of-fs {𝓁} : write-put-invariant_of-fs-goal {𝓁}
+write-put-invariant_of-fs generics known =
+  let G = known.invariant_of-fs.good in
+  let g : Geometry = known.fields_of-fs.g in
+  let eg : known.args.fs.old.1 ≡ g = ap (λ x. x.1) known.fields_of-fs.is in
+  let i : in_volume g known.args.c ≡ true = subst (λ x. in_volume x known.args.c ≡ true) eg known.requires.0 in
+  let r = in-range g known.args.c i in
+  let x : List ℕ = generics.D-Device.bytes known.fields_of-fs.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-write_at.new in
+  let f = fits g (length x) known.args.c G.1 r.0 r.1 in
+  let l : known.args.off + length known.args.d.now ≤ g.cluster = subst (λ x. known.args.off + length known.args.d.now ≤ x.cluster) eg known.requires.1 in
+  let o : known.o.result ≡ spot g known.args.c + known.args.off = rw (known.o.is, known.fields_of-fs-g.is) refl in
+  let W = wrote-outside x y _ _ _ known.o.result known.args.d.now known.write_at-r.result (omega (o, f, l)) known.write_at-r.ensures.value.1 in
+  let b : ℕ = known.o.result + length known.args.d.now in
+  record { good =
+    ( volume-stays x y g known.o.result b G.0 G.1.17 (omega (o, G.1.7, G.1.8)) W
+    , sane-stays x y g known.o.result b G.1 W
+    , known.size.ensures.small ) }
+
+-- ---- The write
+
+pub file-write-returns-then-n-eq0-clause-written {𝓁} : file-write-returns-then-n-eq0-clause-written-goal {𝓁}
+file-write-returns-then-n-eq0-clause-written generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let f : File = known.args.f.old in
+  let cl : g.cluster ≡ known.fields_of-fs-g.cluster =
+    ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is in
+  let ps : f.pos ≡ known.fields_of-f.pos = ap (λ x. x.pos) known.fields_of-f.is in
+  let of : known.off.result ≡ f.pos % g.cluster = rw (cl, ps) known.off.is in
+  let en : 0 ≡ min (length known.args.data.now) (g.cluster - f.pos % g.cluster) =
+    rw (sym of, cl) (grind (known.if-len-cl.branch, known.len.ensures.value, known.if-n-eq0.is)) in
+  subst (λ y. Written old g fl f known.args.data.now (Ok 0) y known.args.f.new)
+    (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (subst (λ y. Written old g fl f known.args.data.now (Ok 0) old y) (sym known.end-f)
+      (written-none old g fl f known.args.data.now known.opened.ensures.opened.1 en known.requires.1))
+
+pub file-write-returns-in-Err-clause-spared {𝓁} : file-write-returns-in-Err-clause-spared-goal {𝓁}
+file-write-returns-in-Err-clause-spared generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  subst (λ y. Spared old y g known.args.f.old.first) (ap (λ x. generics.D-Device.bytes x.0) (sym known.end-fs))
+    (spared-table old (generics.D-Device.bytes known.borrow-place.new.0) g known.args.f.old.first known.opened.ensures.opened.1
+      known.place.ensures.frame)
+
+pub file-write-returns-in-Err-2-clause-spared {𝓁} : file-write-returns-in-Err-2-clause-spared-goal {𝓁}
+file-write-returns-in-Err-2-clause-spared generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.borrow-place.new.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let c : ℕ = known.in-Ok.field-0 in
+  let f : File = known.args.f.old in
+  let P = subst (λ r. Placed old g fl f (known.fields_of-f.pos / known.fields_of-fs-g.cluster) r mid known.borrow-place-2.new) known.in-Ok.is known.place.ensures.placed in
+  let D = subst (λ x. Outside (spot x c) (spot x c + x.cluster) mid new) known.place.ensures.value.0 known.put.ensures.frame in
+  spared-put old mid new g fl f known.borrow-place-2.new (known.fields_of-f.pos / known.fields_of-fs-g.cluster) c known.opened.ensures.opened.1 known.place.ensures.frame P D
+
+pub file-write-returns-clause-spared {𝓁} : file-write-returns-clause-spared-goal {𝓁}
+file-write-returns-clause-spared generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.borrow-place.new.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let c : ℕ = known.in-Ok.field-0 in
+  let f : File = known.args.f.old in
+  let P = subst (λ r. Placed old g fl f (known.fields_of-f.pos / known.fields_of-fs-g.cluster) r mid known.borrow-place-2.new) known.in-Ok.is known.place.ensures.placed in
+  let D = subst (λ x. Outside (spot x c) (spot x c + x.cluster) mid new) known.place.ensures.value.0 known.put.ensures.frame in
+  spared-put old mid new g fl f known.borrow-place-2.new (known.fields_of-f.pos / known.fields_of-fs-g.cluster) c known.opened.ensures.opened.1 known.place.ensures.frame P D
+
+pub file-write-returns-clause-written {𝓁} : file-write-returns-clause-written-goal {𝓁}
+file-write-returns-clause-written generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.borrow-place.new.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let fl : Bool = generics.D-Device.faulty known.args.fs.old.0 in
+  let c : ℕ = known.in-Ok.field-0 in
+  let f : File = known.args.f.old in
+  let f1 : File = known.borrow-place-2.new in
+  let f2 : File = known.args.f.new in
+  let n : ℕ = known.if-len-cl.n in
+  let part : List ℕ = known.copy_first-part.result in
+  let cl : g.cluster ≡ known.fields_of-fs-g.cluster =
+    ap (λ x. x.1.cluster) known.fields_of-fs.is ∙ ap (λ x. x.cluster) known.fields_of-fs-g.is in
+  let ps : f.pos ≡ known.fields_of-f.pos = ap (λ x. x.pos) known.fields_of-f.is in
+  let P = subst (λ r. Placed old g fl f (known.fields_of-f.pos / known.fields_of-fs-g.cluster) r mid f1) known.in-Ok.is known.place.ensures.placed in
+  let en : n ≡ min (length known.args.data.now) (g.cluster - known.off.result) =
+    rw cl (grind (known.if-len-cl.branch, known.len.ensures.value)) in
+  let dn : new ≡ put mid g c known.off.result part =
+    known.put.ensures.done known.in-Ok-put.field-0 known.in-Ok-put.is
+      ∙ rw (known.place.ensures.value.0, known.deref.ensures.value) refl in
+  let p1 : f1.pos ≡ f.pos = known.place.ensures.same.1 in
+  let s1 : f1.size ≡ f.size = known.place.ensures.same.0 in
+  let q1 : f1.pos ≡ known.fields_of-f-2.pos = ap (λ x. x.pos) known.fields_of-f-2.is in
+  let t1 : f1.size ≡ known.fields_of-f-2.size = ap (λ x. x.size) known.fields_of-f-2.is in
+  let p2 : f2.pos ≡ f.pos + n = ap (λ x. x.pos) known.end-f ∙ omega (p1, q1) in
+  let s2 : f2.size ≡ max f.size (f.pos + n) =
+    ap (λ x. x.size) known.end-f ∙ grind (known.if-size-pos.branch, p1, q1, s1, t1) in
+  written-ok old mid new g fl f f1 f2 known.args.data.now part (known.fields_of-f.pos / known.fields_of-fs-g.cluster) c known.off.result n known.opened.ensures.opened.1
+    (known.roomy.ensures.value known.if-not-roomy.is) known.place.ensures.frame P (rw (cl, ps) refl) (rw (cl, ps) known.off.is)
+    known.copy_first-part.ensures.value en dn
+    (ap (λ x. x.first) known.end-f ∙ sym (ap (λ x. x.first) known.fields_of-f-2.is)) known.requires.1 p2 s2
+
+pub file-write-returns-clause-kept {𝓁} : file-write-returns-clause-kept-goal {𝓁}
+file-write-returns-clause-kept generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.borrow-place.new.0 in
+  let new : List ℕ = generics.D-Device.bytes known.args.fs.new.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let c : ℕ = known.in-Ok.field-0 in
+  let f1 : File = known.borrow-place-2.new in
+  let f2 : File = known.args.f.new in
+  let sm : Sane g (length mid) = sane-stays old mid g _ _ known.opened.ensures.opened.1 known.place.ensures.frame in
+  let D = subst (λ x. Outside (spot x c) (spot x c + x.cluster) mid new) known.place.ensures.value.0 known.put.ensures.frame in
+  let tab = data-table mid new g c sm (known.roomy.ensures.value known.if-not-roomy.is) D in
+  let E = known.fields_of-f-2.is in
+  let N = known.end-f in
+  λ n q.
+    ( tracks-data mid new g f1 f2 tab (ap (λ x. x.first) N ∙ sym (ap (λ x. x.first) E)) (ap (λ x. x.known) N ∙ sym (ap (λ x. x.known) E))
+        (ap (λ x. x.at) N ∙ sym (ap (λ x. x.at) E)) (ap (λ x. x.cur) N ∙ sym (ap (λ x. x.cur) E))
+        (known.place.ensures.kept c known.in-Ok.is)
+    , rw N (grind (known.if-size-pos.branch)) )
+
+-- ---- All of the data
+
+pub file-write_all-loop-i-init {𝓁} : file-write_all-loop-i-init-goal {𝓁}
+file-write_all-loop-i-init generics known =
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  ( omega, refl, refl, known.requires
+  , written-start old known.args.fs.old.1 known.args.f.old known.args.data.now known.opened.ensures.opened.1 known.requires.1
+  , spared-start old known.args.fs.old.1 known.args.f.old )
+
+pub file-write_all-loop-i-preserved {𝓁} : file-write_all-loop-i-preserved-goal {𝓁}
+file-write_all-loop-i-preserved generics known =
+  let I = known.loop-i.invariant in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.loop-i.fs.0 in
+  let new : List ℕ = generics.D-Device.bytes known.borrow-write.new.0 in
+  let fl : Bool = generics.D-Device.faulty known.loop-i.fs.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  let i : ℕ = known.loop-i.i in
+  let n : ℕ = known.in-Ok.field-0 in
+  let m : ℕ = known.if-left-cl.value in
+  let D : List ℕ = known.args.data.now in
+  let f1 : File = known.loop-i.f in
+  let f2 : File = known.borrow-write-2.new in
+  let li : i < length D = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let ml : m ≤ length D - i = grind (known.if-left-cl.branch, known.left.is, known.len-2.ensures.value) in
+  let W0 = subst (λ r. Written mid known.loop-i.fs.1 fl f1 known.deref.result.now r new f2) known.in-Ok.is known.write.ensures.written in
+  let W = subst (λ v. Written mid v fl f1 known.deref.result.now (Ok n) new f2) I.1 W0 in
+  let ep : known.deref.result.now ≡ take m (drop i D) = known.deref.ensures.value ∙ known.part-p.ensures.value in
+  let lp : length known.deref.result.now ≡ m = ap length ep ∙ length-take_of_le m (drop i D) (grind (lengths, ml)) in
+  let nm : n ≤ m = grind (W.0, lp) in
+  let ei : known.i.result ≡ i + n = known.i.is in
+  let N = written-next old mid new g fl known.args.f.old f1 f2 D known.deref.result.now i m n known.opened.ensures.opened.1
+    known.requires.1 I.4 ep nm (omega (ml, li)) W in
+  ( omega (ei, nm, ml, li), known.write.ensures.value.0 ∙ I.1, known.write.ensures.value.1 ∙ I.2
+  , subst (λ v. Usable new v f2) I.1 (known.write.ensures.kept n known.in-Ok.is)
+  , subst (λ k. WrittenAll old g known.args.f.old (take k D) new f2) (sym ei) N
+  , spared-next old mid new g known.args.f.old f1 (take i D) I.5 I.4
+      (subst (λ v. Spared mid new v f1.first) I.1 known.write.ensures.spared) )
+
+pub file-write_all-returns-in-Err-clause-spared {𝓁} : file-write_all-returns-in-Err-clause-spared-goal {𝓁}
+file-write_all-returns-in-Err-clause-spared generics known =
+  let I = known.loop-i.invariant in
+  let old : List ℕ = generics.D-Device.bytes known.args.fs.old.0 in
+  let mid : List ℕ = generics.D-Device.bytes known.loop-i.fs.0 in
+  let g : Geometry = known.args.fs.old.1 in
+  subst (λ y. SparedAll old y g known.args.f.old) (ap (λ v. generics.D-Device.bytes v.0) (sym known.end-fs))
+    (spared-next old mid (generics.D-Device.bytes known.borrow-write.new.0) g known.args.f.old known.loop-i.f
+      (take known.loop-i.i known.args.data.now) I.5 I.4 (subst (λ v. Spared mid (generics.D-Device.bytes known.borrow-write.new.0) v known.loop-i.f.first) I.1 known.write.ensures.spared))

@@ -1,0 +1,278 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a chain of clusters is, link by link: it has no cluster twice, it is no longer than the volume, it stays when
+-- the entries of its clusters stay, and it grows by one cluster when its end is linked to a new end.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, kind_ok
+from Rattle.fatfs.specs.Lemmas.Writes use kind-cases
+from Rattle.fatfs.specs.Table use chain, chain_to_end, in_volume, raw, step, top
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.types use Chain, Error, Loop
+from native.List use length-append
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Each cluster of the list leads to the next, and the last one ends the chain.
+unfoldable pub Links : List ℕ → Geometry → List ℕ → Type 0
+Links bs g [] = ⊥
+Links bs g (x ∷ []) = step bs g x ≡ Ok none
+Links bs g (x ∷ (y ∷ r)) = (step bs g x ≡ Ok (some y)) × Links bs g (y ∷ r)
+
+-- ---- Counting
+
+pub count-nil : (x : ℕ) → count x [] ≡ 0
+unfolding count
+count-nil x = refl
+
+pub count-cons : (x y : ℕ) (ys : List ℕ) → count x (y ∷ ys) ≡ cond (eqb x y) 1 0 + count x ys
+unfolding count
+count-cons x y ys = refl
+
+pub count-self : (x : ℕ) (ys : List ℕ) → count x (x ∷ ys) ≡ 1 + count x ys
+count-self x ys = grind (count-cons x x ys)
+
+pub count-skip : (x y : ℕ) (ys : List ℕ) → x ≢ y → count x (y ∷ ys) ≡ count x ys
+count-skip x y ys h = grind (count-cons x y ys, h)
+
+pub count-append : (x : ℕ) (a b : List ℕ) → count x (a ++ b) ≡ count x a + count x b
+count-append x [] b = omega (count-nil x)
+count-append x (y ∷ ys) b = omega (count-cons x y (ys ++ b), count-cons x y ys, count-append x ys b)
+
+pub count-tail : (x y : ℕ) (ys : List ℕ) → 0 < count x ys → 0 < count x (y ∷ ys)
+count-tail x y ys h = omega (count-cons x y ys, h)
+
+-- ---- From the chain that the definition follows to its links, and back
+
+pub links-one : (bs : List ℕ) (g : Geometry) (x : ℕ) → step bs g x ≡ Ok none → Links bs g (x ∷ [])
+unfolding Links
+links-one bs g x h = h
+
+pub links-more : (bs : List ℕ) (g : Geometry) (x y : ℕ) (r : List ℕ) → step bs g x ≡ Ok (some y) → Links bs g (y ∷ r)
+  → Links bs g (x ∷ (y ∷ r))
+unfolding Links
+links-more bs g x y r h k = (h, k)
+
+pub links-of : (bs : List ℕ) (g : Geometry) (n f : ℕ) (cs : List ℕ) → chain_to_end bs g n f ≡ Ok cs
+  → (t : List ℕ) × (cs ≡ n ∷ t) × Links bs g (n ∷ t) × (length (n ∷ t) ≤ f)
+unfolding chain_to_end
+links-of bs g n zero cs h = absurd (cc h)
+links-of bs g n (suc f) cs h = by_step (λ m rest p. links-of bs g m f rest p) (step bs g n) refl h
+  where
+    by_rest : ((m : ℕ) (rest : List ℕ) → chain_to_end bs g m f ≡ Ok rest → (t : List ℕ) × (rest ≡ m ∷ t) × Links bs g (m ∷ t) × (length (m ∷ t) ≤ f))
+      → (m : ℕ) → step bs g n ≡ Ok (some m) → (r : Result (List ℕ) Error) → chain_to_end bs g m f ≡ r
+      → elim r [ Err e ↦ Err e | Ok rest ↦ Ok (n ∷ rest) ] ≡ Ok cs → (t : List ℕ) × (cs ≡ n ∷ t) × Links bs g (n ∷ t) × (length (n ∷ t) ≤ suc f)
+    by_rest ih m q (Err e) p k = absurd (cc k)
+    by_rest ih m q (Ok rest) p k =
+      let w = ih m rest p in
+      let el : length rest ≡ length (m ∷ w.0) = ap length w.1 in
+      (rest, cc (sym k), subst (λ r. Links bs g (n ∷ r)) (sym w.1) (links-more bs g n m w.0 q w.2), omega (el, w.3))
+    by_step : ((m : ℕ) (rest : List ℕ) → chain_to_end bs g m f ≡ Ok rest → (t : List ℕ) × (rest ≡ m ∷ t) × Links bs g (m ∷ t) × (length (m ∷ t) ≤ f))
+      → (s : Result (Option ℕ) Error) → step bs g n ≡ s
+      → elim s [ Err e ↦ Err e | Ok o ↦ elim o [ none ↦ Ok (n ∷ []) | some m ↦ elim (chain_to_end bs g m f) [ Err e ↦ Err e | Ok rest ↦ Ok (n ∷ rest) ] ] ] ≡ Ok cs
+      → (t : List ℕ) × (cs ≡ n ∷ t) × Links bs g (n ∷ t) × (length (n ∷ t) ≤ suc f)
+    by_step ih (Err e) q k = absurd (cc k)
+    by_step ih (Ok none) q k = ([], cc (sym k), links-one bs g n q, omega)
+    by_step ih (Ok (some m)) q k = by_rest ih m q (chain_to_end bs g m f) refl k
+
+pub links-to : (bs : List ℕ) (g : Geometry) (n f : ℕ) (t : List ℕ) → Links bs g (n ∷ t) → length (n ∷ t) ≤ f
+  → chain_to_end bs g n f ≡ Ok (n ∷ t)
+unfolding chain_to_end Links
+links-to bs g n zero t h l = absurd (omega l)
+links-to bs g n (suc f) [] h l = rw h refl
+links-to bs g n (suc f) (y ∷ r) h l = rw (h.0, links-to bs g y f r h.1 (omega l)) refl
+
+-- ---- A chain has no cluster twice
+
+pub links-unique : (bs : List ℕ) (g : Geometry) (x : ℕ) (a b : List ℕ) → Links bs g (x ∷ a) → Links bs g (x ∷ b) → a ≡ b
+unfolding Links
+links-unique bs g x [] [] h k = refl
+links-unique bs g x [] (z ∷ b) h k = absurd (cc (h, k.0))
+links-unique bs g x (y ∷ a) [] h k = absurd (cc (h.0, k))
+links-unique bs g x (y ∷ a) (z ∷ b) h k =
+  let e : y ≡ z = cc (h.0, k.0) in
+  let k2 : Links bs g (y ∷ b) = subst (λ w. Links bs g (w ∷ b)) (sym e) k.1 in
+  rw (links-unique bs g y a b h.1 k2, e) refl
+
+-- From each cluster of a chain on, the rest is a chain.
+pub links-from : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (y : ℕ) → Links bs g cs → 0 < count y cs
+  → (t : List ℕ) × Links bs g (y ∷ t) × (suc (length t) ≤ length cs)
+unfolding Links
+links-from bs g [] y h c = absurd h
+links-from bs g (x ∷ []) y h c =
+  let e : y ≡ x = grind (count-cons y x [], count-nil y, c) in
+  ([], subst (λ w. step bs g w ≡ Ok none) (sym e) h, omega)
+links-from bs g (x ∷ (z ∷ r)) y h c = by_eq (λ k. links-from bs g (z ∷ r) y h.1 k) (eqb y x) refl
+  where
+    by_eq : (0 < count y (z ∷ r) → (t : List ℕ) × Links bs g (y ∷ t) × (suc (length t) ≤ length (z ∷ r)))
+      → (b : Bool) → eqb y x ≡ b → (t : List ℕ) × Links bs g (y ∷ t) × (suc (length t) ≤ length (x ∷ (z ∷ r)))
+    by_eq ih true q =
+      let e : y ≡ x = grind (q) in
+      (z ∷ r, subst (λ w. (step bs g w ≡ Ok (some z)) × Links bs g (z ∷ r)) (sym e) h, omega)
+    by_eq ih false q =
+      let k : 0 < count y (z ∷ r) = grind (count-cons y x (z ∷ r), c, q) in
+      let w = ih k in
+      (w.0, w.1, omega w.2)
+
+pub links-once : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (x : ℕ) → Links bs g cs → count x cs ≤ 1
+unfolding Links
+links-once bs g [] x h = absurd h
+links-once bs g (y ∷ []) x h = grind (count-cons x y [], count-nil x)
+links-once bs g (y ∷ (z ∷ r)) x h =
+  let ih : count x (z ∷ r) ≤ 1 = links-once bs g (z ∷ r) x h.1 in
+  let c : (x ≢ y) ⊎ ((x ≡ y) × ((count x (z ∷ r) ≡ 0) ⊎ (0 < count x (z ∷ r)))) = omega in
+  elim c [
+    inl n ↦ omega (count-skip x y (z ∷ r) n, ih)
+  | inr p ↦ elim p.1 [
+      inl q ↦ grind (count-cons x y (z ∷ r), q)
+    | inr q ↦
+        let w = links-from bs g (z ∷ r) x h.1 q in
+        let k : Links bs g (y ∷ w.0) = subst (λ v. Links bs g (v ∷ w.0)) p.0 w.1 in
+        let e : w.0 ≡ z ∷ r = links-unique bs g y w.0 (z ∷ r) k h in
+        absurd (omega (ap length e, w.2)) ] ]
+
+-- ---- What a chain needs of the table
+
+pub step-same : (bs bs2 : List ℕ) (g : Geometry) (x : ℕ) → raw bs2 g x ≡ raw bs g x → step bs2 g x ≡ step bs g x
+step-same bs bs2 g x h = rw h refl
+
+pub links-stay : (bs bs2 : List ℕ) (g : Geometry) (cs : List ℕ) → ((x : ℕ) → 0 < count x cs → raw bs2 g x ≡ raw bs g x)
+  → Links bs g cs → Links bs2 g cs
+unfolding Links
+links-stay bs bs2 g [] e h = h
+links-stay bs bs2 g (x ∷ []) e h = step-same bs bs2 g x (e x (omega (count-self x []))) ∙ h
+links-stay bs bs2 g (x ∷ (y ∷ r)) e h =
+  ( step-same bs bs2 g x (e x (omega (count-self x (y ∷ r)))) ∙ h.0
+  , links-stay bs bs2 g (y ∷ r) (λ z k. e z (count-tail z x (y ∷ r) k)) h.1 )
+
+-- A chain whose last cluster now leads to `m`, which ends it.
+pub links-grow : (bs bs2 : List ℕ) (g : Geometry) (a : List ℕ) (l m : ℕ)
+  → ((x : ℕ) → 0 < count x a → raw bs2 g x ≡ raw bs g x) → step bs2 g l ≡ Ok (some m) → step bs2 g m ≡ Ok none
+  → Links bs g (a ++ (l ∷ [])) → Links bs2 g (a ++ (l ∷ (m ∷ [])))
+unfolding Links
+links-grow bs bs2 g [] l m e h k p = (h, k)
+links-grow bs bs2 g (x ∷ []) l m e h k p = (step-same bs bs2 g x (e x (omega (count-self x []))) ∙ p.0, (h, k))
+links-grow bs bs2 g (x ∷ (y ∷ r)) l m e h k p =
+  ( step-same bs bs2 g x (e x (omega (count-self x (y ∷ r)))) ∙ p.0
+  , links-grow bs bs2 g (y ∷ r) l m (λ z c. e z (count-tail z x (y ∷ r) c)) h k p.1 )
+
+pub in-range : (g : Geometry) (n : ℕ) → in_volume g n ≡ true → (2 ≤ n) × (n < g.clusters + 2)
+in-range g n h = grind (h)
+
+pub range-in : (g : Geometry) (n : ℕ) → 2 ≤ n → n < g.clusters + 2 → in_volume g n ≡ true
+range-in g n h k = grind (h, k)
+
+pub step-leads : (bs : List ℕ) (g : Geometry) (x y : ℕ) → step bs g x ≡ Ok (some y) → (raw bs g x ≡ y) × (in_volume g y ≡ true)
+step-leads bs g x y h = grind (h)
+
+-- Every cluster of a chain that starts in the volume is of the volume.
+pub links-in : (bs : List ℕ) (g : Geometry) (n : ℕ) (t : List ℕ) (x : ℕ) → in_volume g n ≡ true → Links bs g (n ∷ t)
+  → 0 < count x (n ∷ t) → in_volume g x ≡ true
+unfolding Links
+links-in bs g n [] x i h c = let e : x ≡ n = grind (count-cons x n [], count-nil x, c) in rw e i
+links-in bs g n (y ∷ r) x i h c = by_eq (λ k. links-in bs g y r x (step-leads bs g n y h.0).1 h.1 k) (eqb x n) refl
+  where
+    by_eq : (0 < count x (y ∷ r) → in_volume g x ≡ true) → (b : Bool) → eqb x n ≡ b → in_volume g x ≡ true
+    by_eq ih true q = let e : x ≡ n = grind (q) in rw e i
+    by_eq ih false q = ih (grind (count-cons x n (y ∷ r), c, q))
+
+-- No cluster of a chain is free.
+pub links-used : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (x : ℕ) → Links bs g cs → 0 < count x cs → raw bs g x ≢ 0
+unfolding Links
+links-used bs g cs x h c z =
+  let w = links-from bs g cs x h c in
+  used w.0 w.1
+  where
+    free_breaks : step bs g x ≡ Err (Chain x)
+    free_breaks = go (eqb g.kind 12) (eqb g.kind 16) (eqb g.kind 32) refl refl refl
+      where
+        go : (a b c : Bool) → eqb g.kind 12 ≡ a → eqb g.kind 16 ≡ b → eqb g.kind 32 ≡ c → step bs g x ≡ Err (Chain x)
+        go a b c p q r = grind (z, p, q, r)
+    used : (t : List ℕ) → Links bs g (x ∷ t) → ⊥
+    used [] k = cc (free_breaks, k)
+    used (y ∷ r) k = cc (free_breaks, k.0)
+
+-- ---- No more clusters than the volume has
+
+unfoldable pub counts : List ℕ → ℕ → ℕ
+counts cs zero = 0
+counts cs (suc i) = counts cs i + count (i + 2) cs
+
+pub counts-nil : (i : ℕ) → counts [] i ≡ 0
+unfolding counts
+counts-nil zero = refl
+counts-nil (suc i) = omega (counts-nil i, count-nil (i + 2))
+
+pub counts-below : (x : ℕ) (cs : List ℕ) (i : ℕ) → i + 2 ≤ x → counts (x ∷ cs) i ≡ counts cs i
+unfolding counts
+counts-below x cs zero h = refl
+counts-below x cs (suc i) h = omega (counts-below x cs i (omega h), count-skip (i + 2) x cs (λ q. absurd (omega (q, h))))
+
+pub counts-cons : (x : ℕ) (cs : List ℕ) (i : ℕ) → 2 ≤ x → x < i + 2 → counts (x ∷ cs) i ≡ 1 + counts cs i
+unfolding counts
+counts-cons x cs zero h k = absurd (omega (h, k))
+counts-cons x cs (suc i) h k =
+  let c : (x ≡ i + 2) ⊎ (x < i + 2) = omega k in
+  elim c [
+    inl e ↦
+      let s : count (i + 2) (x ∷ cs) ≡ 1 + count (i + 2) cs = rw e (count-self (i + 2) cs) in
+      omega (counts-below x cs i (omega e), s)
+  | inr l ↦ omega (counts-cons x cs i h l, count-skip (i + 2) x cs (λ q. absurd (omega (q, l)))) ]
+
+pub counts-all : (cs : List ℕ) (n : ℕ) → ((x : ℕ) → 0 < count x cs → (2 ≤ x) × (x < n + 2)) → counts cs n ≡ length cs
+counts-all [] n h = counts-nil n
+counts-all (x ∷ cs) n h =
+  let r = h x (omega (count-self x cs)) in
+  omega (counts-cons x cs n r.0 r.1, counts-all cs n (λ y c. h y (count-tail y x cs c)))
+
+pub counts-most : (cs : List ℕ) (n : ℕ) → ((x : ℕ) → count x cs ≤ 1) → counts cs n ≤ n
+unfolding counts
+counts-most cs zero h = omega
+counts-most cs (suc n) h = omega (counts-most cs n h, h (n + 2))
+
+pub length-most : (cs : List ℕ) (n : ℕ) → ((x : ℕ) → count x cs ≤ 1) → ((x : ℕ) → 0 < count x cs → (2 ≤ x) × (x < n + 2))
+  → length cs ≤ n
+length-most cs n h k = omega (counts-all cs n k, counts-most cs n h)
+
+-- ---- The whole chain, as the definition has it
+
+pub chain-links : (bs : List ℕ) (g : Geometry) (n : ℕ) (cs : List ℕ) → chain bs g n ≡ Ok cs
+  → (in_volume g n ≡ true) × ((t : List ℕ) × (cs ≡ n ∷ t) × Links bs g (n ∷ t))
+chain-links bs g n cs h = go (in_volume g n) refl h
+  where
+    go : (b : Bool) → in_volume g n ≡ b → cond b (chain_to_end bs g n g.clusters) (Err (Chain n)) ≡ Ok cs
+      → (in_volume g n ≡ true) × ((t : List ℕ) × (cs ≡ n ∷ t) × Links bs g (n ∷ t))
+    go true q k = let w = links-of bs g n g.clusters cs k in (q, (w.0, w.1, w.2))
+    go false q k = absurd (cc k)
+
+pub links-chain : (bs : List ℕ) (g : Geometry) (n : ℕ) (t : List ℕ) → in_volume g n ≡ true → Links bs g (n ∷ t)
+  → chain bs g n ≡ Ok (n ∷ t)
+links-chain bs g n t i h =
+  let l : length (n ∷ t) ≤ g.clusters = length-most (n ∷ t) g.clusters (λ x. links-once bs g (n ∷ t) x h)
+    (λ x c. in-range g x (links-in bs g n t x i h c)) in
+  rw i (links-to bs g n g.clusters t h l)
+
+-- ---- One step, from what the entry holds
+
+pub step-end : (bs : List ℕ) (g : Geometry) (size x : ℕ) → Sane g size → in_volume g x ≡ true → raw bs g x ≡ top g
+  → step bs g x ≡ Ok none
+step-end bs g size x s i h =
+  let r = in-range g x i in
+  elim (kind-cases g.kind s.5) [
+    inl e ↦ rw (h, e) refl
+  | inr q ↦ elim q [ inl e ↦ rw (h, e) refl | inr e ↦ let l : leb 268435447 x ≡ false = grind (r, s.12) in rw (h, e, l) refl ] ]
+
+pub step-on : (bs : List ℕ) (g : Geometry) (size x y : ℕ) → Sane g size → in_volume g x ≡ true → in_volume g y ≡ true
+  → raw bs g x ≡ y → step bs g x ≡ Ok (some y)
+step-on bs g size x y s i j h =
+  let r = in-range g x i in
+  let q = in-range g y j in
+  elim (kind-cases g.kind s.5) [
+    inl e ↦ let c : g.clusters < 4085 = s.21 (rw e refl) in grind (h, e, j, r, q, c)
+  | inr k ↦ elim k [
+      inl e ↦ let c : g.clusters < 65525 = s.6 (rw e refl) in grind (h, e, j, r, q, c)
+    | inr e ↦ grind (h, e, j, r, q, s.12) ] ]

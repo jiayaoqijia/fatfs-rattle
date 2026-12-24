@@ -1,0 +1,283 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What bytes put in one cluster do to the bytes of a file: they are in it at their place, and no other cluster and no
+-- entry of the table changes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, at
+from Rattle.fatfs.specs.Lemmas.Files use cluster-length, fits
+from Rattle.fatfs.specs.Lemmas.Links use count-cons, count-self, count-skip, count-tail, in-range
+from Rattle.fatfs.specs.Lemmas.Writes use
+    le-ext, patch-after, patch-before, patch-in, patch-length, patch-outside, pull, raw-pull, roomy-fits, same-take, slot-in
+from Rattle.fatfs.specs.Table use bytes_of, cluster_bytes, in_volume, raw
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.specs.Write use Fits, Outside, Roomy, patch, put, slot_at, width
+from native.List use
+    ext_get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-eq_default, get_or-take, length-append, length-drop,
+    length-take_of_le, lengths
+from native.Nat use add-mul, mul-le-mul_right
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists
+
+pub patch-size : (bs d : List ℕ) (off : ℕ) → off ≤ length bs → length (patch bs off d) ≡ max (length bs) (off + length d)
+patch-size bs d off h =
+  let r : List ℕ = drop (off + length d) bs in
+  let a = length-append (take off bs) (d ++ r) in
+  let b = length-append d r in
+  let c = length-take_of_le off bs h in
+  let e = length-drop (off + length d) bs in
+  let t : length (patch bs off d) ≡ off + (length d + (length bs - (off + length d))) = a ∙ omega (b, c, e) in
+  t ∙ grind (h)
+
+-- A patch that lies in the first part, and one that lies in the second.
+pub patch-left : (a b d : List ℕ) (off : ℕ) → off + length d ≤ length a → patch (a ++ b) off d ≡ patch a off d ++ b
+patch-left a b d off h =
+  let la : length (patch a off d) ≡ length a = patch-length a d off h in
+  let ll : length (a ++ b) ≡ length a + length b = length-append a b in
+  let l2 : length (patch a off d ++ b) ≡ length (patch a off d) + length b = length-append (patch a off d) b in
+  let l1 : length (patch (a ++ b) off d) ≡ length (a ++ b) = patch-length (a ++ b) d off (omega (h, ll)) in
+  ext_get_or 0 (patch (a ++ b) off d) (patch a off d ++ b) (omega (la, ll, l1, l2))
+    (λ i _.
+      let w : (i < off) ⊎ (((off ≤ i) × (i < off + length d)) ⊎ (((off + length d ≤ i) × (i < length a)) ⊎ (length a ≤ i))) = omega in
+      elim w [
+        inl p ↦
+          patch-before (a ++ b) d off i (omega (h, ll)) p ∙ get_or-append a b 0 i (omega (p, h))
+            ∙ sym (get_or-append (patch a off d) b 0 i (omega (p, h, la)) ∙ patch-before a d off i (omega h) p)
+      | inr r ↦ elim r [
+          inl p ↦
+            let k : ℕ = i - off in
+            let e : i ≡ off + k = omega p in
+            rw e (patch-in (a ++ b) d off k (omega (h, ll)) (omega p)
+              ∙ sym (get_or-append (patch a off d) b 0 (off + k) (omega (p, h, la)) ∙ patch-in a d off k (omega h) (omega p)))
+        | inr r2 ↦ elim r2 [
+            inl p ↦
+              patch-after (a ++ b) d off i (omega (h, ll)) p.0 ∙ get_or-append a b 0 i p.1
+                ∙ sym (get_or-append (patch a off d) b 0 i (omega (p, la)) ∙ patch-after a d off i (omega h) p.0)
+          | inr p ↦
+              patch-after (a ++ b) d off i (omega (h, ll)) (omega (p, h)) ∙ get_or-append_right a b 0 i p
+                ∙ ap (λ m. get_or b (i - m) 0) (sym la)
+                ∙ sym (get_or-append_right (patch a off d) b 0 i (omega (p, la))) ] ] ])
+
+pub patch-right : (a b d : List ℕ) (off : ℕ) → off + length d ≤ length b
+  → patch (a ++ b) (length a + off) d ≡ a ++ patch b off d
+patch-right a b d off h =
+  let O : ℕ = length a + off in
+  let lb : length (patch b off d) ≡ length b = patch-length b d off h in
+  let ll : length (a ++ b) ≡ length a + length b = length-append a b in
+  let l2 : length (a ++ patch b off d) ≡ length a + length (patch b off d) = length-append a (patch b off d) in
+  let l1 : length (patch (a ++ b) O d) ≡ length (a ++ b) = patch-length (a ++ b) d O (omega (h, ll)) in
+  ext_get_or 0 (patch (a ++ b) O d) (a ++ patch b off d) (omega (lb, ll, l1, l2))
+    (λ i _.
+      let w : (i < length a) ⊎ (((length a ≤ i) × (i < O)) ⊎ (((O ≤ i) × (i < O + length d)) ⊎ (O + length d ≤ i))) = omega in
+      elim w [
+        inl p ↦
+          patch-before (a ++ b) d O i (omega (h, ll)) (omega p) ∙ get_or-append a b 0 i p ∙ sym (get_or-append a (patch b off d) 0 i p)
+      | inr r ↦ elim r [
+          inl p ↦
+            patch-before (a ++ b) d O i (omega (h, ll)) p.1 ∙ get_or-append_right a b 0 i p.0
+              ∙ sym (get_or-append_right a (patch b off d) 0 i p.0 ∙ patch-before b d off (i - length a) (omega h) (omega p))
+        | inr r2 ↦ elim r2 [
+            inl p ↦
+              let k : ℕ = i - O in
+              let e : O + k ≡ i = omega p in
+              let e2 : off + k ≡ i - length a = omega p in
+              ap (at (patch (a ++ b) O d)) (sym e) ∙ patch-in (a ++ b) d O k (omega (h, ll)) (omega p)
+                ∙ sym (get_or-append_right a (patch b off d) 0 i (omega p) ∙ ap (at (patch b off d)) (sym e2)
+                    ∙ patch-in b d off k (omega h) (omega p))
+          | inr p ↦
+              patch-after (a ++ b) d O i (omega (h, ll)) p ∙ get_or-append_right a b 0 i (omega p)
+                ∙ sym (get_or-append_right a (patch b off d) 0 i (omega p)
+                    ∙ patch-after b d off (i - length a) (omega h) (omega p)) ] ] ])
+
+-- Of the first `size` elements, with a patch that starts in them or at their end: as many as it takes.
+pub take-patch : (b d : List ℕ) (size pos : ℕ) → pos ≤ size → size ≤ length b → pos + length d ≤ length b
+  → take (max size (pos + length d)) (patch b pos d) ≡ patch (take size b) pos d
+take-patch b d size pos h k l =
+  let M : ℕ = max size (pos + length d) in
+  let ls : length (take size b) ≡ size = length-take_of_le size b k in
+  let lp : length (patch b pos d) ≡ length b = patch-length b d pos l in
+  let mb : (size ≤ M) × (pos + length d ≤ M) × (M ≤ length b) = grind (k, l) in
+  let lq : length (patch (take size b) pos d) ≡ M = patch-size (take size b) d pos (omega (h, ls)) ∙ ap (λ x. max x (pos + length d)) ls in
+  let lt : length (take M (patch b pos d)) ≡ M = length-take_of_le M (patch b pos d) (omega (lp, mb)) in
+  ext_get_or 0 (take M (patch b pos d)) (patch (take size b) pos d) (lt ∙ sym lq)
+    (λ i q.
+      let li : i < M = omega (q, lt) in
+      let w : (i < pos) ⊎ (((pos ≤ i) × (i < pos + length d)) ⊎ (pos + length d ≤ i)) = omega in
+      get_or-take M (patch b pos d) i 0 li ∙
+      elim w [
+        inl p ↦
+          patch-before b d pos i (omega l) p
+            ∙ sym (patch-before (take size b) d pos i (omega (h, ls)) p ∙ get_or-take size b i 0 (omega (p, h)))
+      | inr r ↦ elim r [
+          inl p ↦
+            let e : i ≡ pos + (i - pos) = omega p in
+            rw e (patch-in b d pos (i - pos) (omega l) (omega p) ∙ sym (patch-in (take size b) d pos (i - pos) (omega (h, ls)) (omega p)))
+        | inr p ↦
+            let ls2 : i < size = grind (p, li) in
+            patch-after b d pos i (omega l) p
+              ∙ sym (patch-after (take size b) d pos i (omega (h, ls)) p ∙ get_or-take size b i 0 ls2) ] ])
+
+-- ---- Clusters
+
+-- Where a cluster is.
+abbrev pub spot : Geometry → ℕ → ℕ
+spot g n = g.data_at + (n - 2) * g.cluster
+
+pub spots-apart : (g : Geometry) (m n : ℕ) → 2 ≤ m → 2 ≤ n → m ≢ n
+  → (spot g m + g.cluster ≤ spot g n) ⊎ (spot g n + g.cluster ≤ spot g m)
+spots-apart g m n a b h =
+  let w : (m + 1 ≤ n) ⊎ (n + 1 ≤ m) = omega h in
+  elim w [
+    inl p ↦
+      let k : (m - 2 + 1) * g.cluster ≤ (n - 2) * g.cluster = mul-le-mul_right g.cluster (omega (p, a)) in
+      inl (omega (k, add-mul (m - 2) 1 g.cluster))
+  | inr p ↦
+      let k : (n - 2 + 1) * g.cluster ≤ (m - 2) * g.cluster = mul-le-mul_right g.cluster (omega (p, b)) in
+      inr (omega (k, add-mul (n - 2) 1 g.cluster)) ]
+
+pub put-outside : (bs d : List ℕ) (g : Geometry) (n off : ℕ) → Sane g (length bs) → in_volume g n ≡ true
+  → off + length d ≤ g.cluster → Outside (spot g n) (spot g n + g.cluster) bs (put bs g n off d)
+put-outside bs d g n off s i h =
+  let r = in-range g n i in
+  let f = fits g (length bs) n s r.0 r.1 in
+  let p = patch-outside bs d (spot g n + off) (omega (f, h)) in
+  (p.0, λ k w. p.1 k (elim w [ inl a ↦ inl (omega a) | inr a ↦ inr (omega (a, h)) ]))
+
+pub put-other : (bs d : List ℕ) (g : Geometry) (n off m : ℕ) → Sane g (length bs) → in_volume g n ≡ true
+  → off + length d ≤ g.cluster → in_volume g m ≡ true → m ≢ n → cluster_bytes (put bs g n off d) g m ≡ cluster_bytes bs g m
+put-other bs d g n off m s i h j ne =
+  let rn = in-range g n i in
+  let rm = in-range g m j in
+  let p = put-outside bs d g n off s i h in
+  let w = spots-apart g m n rm.0 rn.0 ne in
+  ext_get_or 0 (take g.cluster (drop (spot g m) (put bs g n off d))) (take g.cluster (drop (spot g m) bs)) (grind (lengths, p.0))
+    (λ k l.
+      let lk : k < g.cluster = grind (lengths, l) in
+      get_or-take g.cluster (drop (spot g m) (put bs g n off d)) k 0 lk ∙ get_or-drop (spot g m) (put bs g n off d) k 0
+        ∙ p.1 (spot g m + k) (elim w [ inl a ↦ inl (omega (a, lk)) | inr a ↦ inr (omega a) ])
+        ∙ sym (get_or-take g.cluster (drop (spot g m) bs) k 0 lk ∙ get_or-drop (spot g m) bs k 0))
+
+pub put-self : (bs d : List ℕ) (g : Geometry) (n off : ℕ) → Sane g (length bs) → in_volume g n ≡ true
+  → off + length d ≤ g.cluster → cluster_bytes (put bs g n off d) g n ≡ patch (cluster_bytes bs g n) off d
+put-self bs d g n off s i h =
+  let r = in-range g n i in
+  let f = fits g (length bs) n s r.0 r.1 in
+  let S : ℕ = spot g n in
+  let new : List ℕ = put bs g n off d in
+  let ln : length new ≡ length bs = patch-length bs d (S + off) (omega (f, h)) in
+  let lc : length (cluster_bytes bs g n) ≡ g.cluster = cluster-length bs g n s i in
+  let l2 : length (cluster_bytes new g n) ≡ g.cluster = cluster-length new g n (subst (Sane g) (sym ln) s) i in
+  let l3 : length (patch (cluster_bytes bs g n) off d) ≡ g.cluster = patch-length (cluster_bytes bs g n) d off (omega (lc, h)) ∙ lc in
+  let old_at : (k : ℕ) → k < g.cluster → at (cluster_bytes bs g n) k ≡ at bs (S + k) =
+    λ k l. get_or-take g.cluster (drop S bs) k 0 l ∙ get_or-drop S bs k 0 in
+  ext_get_or 0 (cluster_bytes new g n) (patch (cluster_bytes bs g n) off d) (l2 ∙ sym l3)
+    (λ k q.
+      let l : k < g.cluster = omega (q, l2) in
+      let w : (k < off) ⊎ (((off ≤ k) × (k < off + length d)) ⊎ (off + length d ≤ k)) = omega in
+      get_or-take g.cluster (drop S new) k 0 l ∙ get_or-drop S new k 0 ∙
+      elim w [
+        inl p ↦
+          patch-before bs d (S + off) (S + k) (omega (f, h)) (omega p) ∙ sym (old_at k l)
+            ∙ sym (patch-before (cluster_bytes bs g n) d off k (omega (lc, h)) p)
+      | inr v ↦ elim v [
+          inl p ↦
+            let e : S + k ≡ S + off + (k - off) = omega p in
+            let e2 : k ≡ off + (k - off) = omega p in
+            ap (at new) e ∙ patch-in bs d (S + off) (k - off) (omega (f, h)) (omega p)
+              ∙ sym (ap (at (patch (cluster_bytes bs g n) off d)) e2
+                  ∙ patch-in (cluster_bytes bs g n) d off (k - off) (omega (lc, h)) (omega p))
+        | inr p ↦
+            patch-after bs d (S + off) (S + k) (omega (f, h)) (omega p) ∙ sym (old_at k l)
+              ∙ sym (patch-after (cluster_bytes bs g n) d off k (omega (lc, h)) p) ] ])
+
+-- ---- The bytes of a list of clusters
+
+pub bytes-same : (x y : List ℕ) (g : Geometry) (cs : List ℕ)
+  → ((c : ℕ) → 0 < count c cs → cluster_bytes y g c ≡ cluster_bytes x g c) → bytes_of y g cs ≡ bytes_of x g cs
+unfolding bytes_of
+bytes-same x y g [] h = refl
+bytes-same x y g (c ∷ cs) h =
+  rw (h c (omega (count-self c cs)), bytes-same x y g cs (λ z k. h z (count-tail z c cs k))) refl
+
+pub bytes-append : (bs : List ℕ) (g : Geometry) (a b : List ℕ) → bytes_of bs g (a ++ b) ≡ bytes_of bs g a ++ bytes_of bs g b
+unfolding bytes_of
+bytes-append bs g [] b = refl
+bytes-append bs g (c ∷ a) b =
+  ap (λ t. cluster_bytes bs g c ++ t) (bytes-append bs g a b) ∙ sym (append_assoc (cluster_bytes bs g c) (bytes_of bs g a) (bytes_of bs g b))
+
+abbrev pub Inside : Geometry → List ℕ → Type 0
+Inside g cs = (x : ℕ) → 0 < count x cs → in_volume g x ≡ true
+
+pub bytes-length : (bs : List ℕ) (g : Geometry) (cs : List ℕ) → Sane g (length bs) → Inside g cs
+  → length (bytes_of bs g cs) ≡ length cs * g.cluster
+unfolding bytes_of
+bytes-length bs g [] s h = omega
+bytes-length bs g (c ∷ cs) s h =
+  let a = cluster-length bs g c s (h c (omega (count-self c cs))) in
+  let ih = bytes-length bs g cs s (λ x k. h x (count-tail x c cs k)) in
+  let o : length (c ∷ cs) ≡ length cs + 1 = omega in
+  length-append (cluster_bytes bs g c) (bytes_of bs g cs) ∙ omega (a, ih, add-mul (length cs) 1 g.cluster, ap (λ k. k * g.cluster) o)
+
+-- Bytes put in cluster `n`, the one at index `j`, are put in the bytes of the list at their place.
+pub bytes-put : (bs d : List ℕ) (g : Geometry) (cs : List ℕ) (j n off : ℕ) → Sane g (length bs) → Inside g cs
+  → ((x : ℕ) → count x cs ≤ 1) → j < length cs → get_or cs j 0 ≡ n → off + length d ≤ g.cluster
+  → bytes_of (put bs g n off d) g cs ≡ patch (bytes_of bs g cs) (j * g.cluster + off) d
+unfolding bytes_of
+bytes-put bs d g [] j n off s h u l e o = absurd (omega l)
+bytes-put bs d g (c ∷ cs) zero n off s h u l e o =
+  let i : in_volume g c ≡ true = h c (omega (count-self c cs)) in
+  let ec : c ≡ n = e in
+  let lc = cluster-length bs g c s i in
+  let z : 0 * g.cluster + off ≡ off = omega in
+  let rest : bytes_of (put bs g c off d) g cs ≡ bytes_of bs g cs =
+    bytes-same bs (put bs g c off d) g cs (λ x k.
+      put-other bs d g c off x s i o (h x (count-tail x c cs k)) (λ q. absurd (grind (q, k, u c, count-self c cs)))) in
+  rw (sym ec, z, put-self bs d g c off s i o, rest) (sym (patch-left (cluster_bytes bs g c) (bytes_of bs g cs) d off (omega (lc, o))))
+bytes-put bs d g (c ∷ cs) (suc j) n off s h u l e o =
+  let i : in_volume g c ≡ true = h c (omega (count-self c cs)) in
+  let lc = cluster-length bs g c s i in
+  let inn : 0 < count n cs = member cs j n (omega l) e in
+  let ne : c ≢ n = λ q. absurd (grind (q, inn, u c, count-self c cs)) in
+  let iv : in_volume g n ≡ true = h n (count-tail n c cs inn) in
+  let hs : Inside g cs = λ x k. h x (count-tail x c cs k) in
+  let ih = bytes-put bs d g cs j n off s hs (λ x. less x) (omega l) e o in
+  let lb = bytes-length bs g cs s hs in
+  let m : (j + 1) * g.cluster ≤ length cs * g.cluster = mul-le-mul_right g.cluster (omega l) in
+  let r : j * g.cluster + off + length d ≤ length (bytes_of bs g cs) = omega (lb, m, add-mul j 1 g.cluster, o) in
+  let sj : suc j ≡ j + 1 = omega in
+  let p : suc j * g.cluster + off ≡ length (cluster_bytes bs g c) + (j * g.cluster + off) =
+    omega (lc, add-mul j 1 g.cluster, ap (λ k. k * g.cluster) sj) in
+  rw (put-other bs d g n off c s iv o i ne, ih, p) (sym (patch-right (cluster_bytes bs g c) (bytes_of bs g cs) d (j * g.cluster + off) r))
+  where
+    less : (x : ℕ) → count x cs ≤ 1
+    less x = omega (u x, count-cons x c cs)
+    member : (cs : List ℕ) (j n : ℕ) → j < length cs → get_or cs j 0 ≡ n → 0 < count n cs
+    member [] j n l e = absurd (omega l)
+    member (x ∷ xs) zero n l e = let q : x ≡ n = e in rw q (omega (count-self n xs))
+    member (x ∷ xs) (suc j) n l e = count-tail n x xs (member xs j n (omega l) e)
+
+-- ---- The table and the data do not touch
+
+pub table-then-data : (bs new : List ℕ) (g : Geometry) (c : ℕ) → Sane g (length bs)
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs new → cluster_bytes new g c ≡ cluster_bytes bs g c
+table-then-data bs new g c s p =
+  ext_get_or 0 (take g.cluster (drop (spot g c) new)) (take g.cluster (drop (spot g c) bs)) (grind (lengths, p.0))
+    (λ k l.
+      let lk : k < g.cluster = grind (lengths, l) in
+      get_or-take g.cluster (drop (spot g c) new) k 0 lk ∙ get_or-drop (spot g c) new k 0
+        ∙ p.1 (spot g c + k) (inr (omega (s.20, s.8)))
+        ∙ sym (get_or-take g.cluster (drop (spot g c) bs) k 0 lk ∙ get_or-drop (spot g c) bs k 0))
+
+pub data-then-table : (bs new : List ℕ) (g : Geometry) (b n : ℕ) → Sane g (length bs) → Roomy g → in_volume g n ≡ true
+  → Outside g.data_at b bs new → raw new g n ≡ raw bs g n
+data-then-table bs new g b n s r i p =
+  let f = (roomy-fits g (length bs) n s r i).1 in
+  let w = slot-in g (length bs) n 0 s f (omega s.18) in
+  let e = le-ext new bs (slot_at g n 0) (slot_at g n 0) (width g) (λ j l. p.1 (slot_at g n 0 + j) (inl (omega (l, w, s.8, s.20)))) in
+  raw-pull new g n s.5 ∙ ap (λ x. pull g n x) e ∙ sym (raw-pull bs g n s.5)

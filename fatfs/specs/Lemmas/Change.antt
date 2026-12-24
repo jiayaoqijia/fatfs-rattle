@@ -1,0 +1,371 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Changes made piece by piece within the clusters of one owner.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.specs.Boot use Geometry, Sane, at
+from Rattle.fatfs.specs.Lemmas.Data use bytes-append, bytes-length, bytes-put, bytes-same, put-outside, put-self, spot, table-then-data
+from Rattle.fatfs.specs.Lemmas.Files use along-some, along-zero, cluster-length
+from Rattle.fatfs.specs.Lemmas.Grow use Ended, Joined, end-last, ended
+from Rattle.fatfs.specs.Lemmas.Links use
+    Links, count-append, count-nil, count-skip, links-grow, step-end, step-on, chain-links, in-range, length-most, links-chain, links-in, links-stay
+from Rattle.fatfs.specs.Lemmas.Store use data-others, data-table, held-facts, member, one-self
+from Rattle.fatfs.specs.Lemmas.Writes use
+    le-ext, patch-after, patch-before, patch-in, patch-length, pull, raw-pull, roomy-fits, same-take-after, sane-stays,
+    set-other, set-outside, set-same, slot-in
+from Rattle.fatfs.specs.Read use along, dir_at
+from Rattle.fatfs.types use Error
+from Rattle.fatfs.specs.Table use bytes_of, chain, cluster_bytes, in_volume, raw, step
+from Rattle.fatfs.specs.Tree use count
+from Rattle.fatfs.specs.Write use
+    Bytes, DirGrown, DirOnly, DirSpared, Freed, OnlyIn, Opened, Outside, Roomy, Taken, set_entry, Sound, dir_first, in_region, patch, put, slot_at, width
+from native.List use take-append-drop, drop_of_length-le, length-replicate, replicate, ext_get_or, get_or, get_or-drop, get_or-take, lengths
+from native.Nat use add-mul, div-add-mod', mod-lt, mul-le-mul_left, mul-le-mul_right
+from std.List use append-nil, append_assoc
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Two pieces of `s`, one after the other, are one piece.
+pub patch-on : (bs s : List ℕ) (off i n : ℕ) → off + length s ≤ length bs → i + n ≤ length s
+  → patch (patch bs off (take i s)) (off + i) (take n (drop i s)) ≡ patch bs off (take (i + n) s)
+patch-on bs s off i n h k =
+  let A : List ℕ = take i s in
+  let B : List ℕ = take n (drop i s) in
+  let C : List ℕ = take (i + n) s in
+  let la : length A ≡ i = grind (lengths, k) in
+  let lb : length B ≡ n = grind (lengths, k) in
+  let lc : length C ≡ i + n = grind (lengths, k) in
+  let P : List ℕ = patch bs off A in
+  let lp : length P ≡ length bs = patch-length bs A off (omega (h, k, la)) in
+  let l1 : length (patch P (off + i) B) ≡ length P = patch-length P B (off + i) (omega (h, k, lb, lp)) in
+  let l2 : length (patch bs off C) ≡ length bs = patch-length bs C off (omega (h, k, lc)) in
+  ext_get_or 0 (patch P (off + i) B) (patch bs off C) (omega (l1, lp, l2))
+    (λ j _.
+      let w : (j < off) ⊎ (((off ≤ j) × (j < off + i)) ⊎ (((off + i ≤ j) × (j < off + i + n)) ⊎ (off + i + n ≤ j))) = omega in
+      elim w [
+        inl p ↦
+          patch-before P B (off + i) j (omega (lp, h, k)) (omega p) ∙ patch-before bs A off j (omega h) p
+            ∙ sym (patch-before bs C off j (omega h) p)
+      | inr r ↦ elim r [
+          inl p ↦
+            let q : ℕ = j - off in
+            let e : j ≡ off + q = omega p in
+            patch-before P B (off + i) j (omega (lp, h, k)) p.1
+              ∙ rw e (patch-in bs A off q (omega h) (omega (la, p)) ∙ get_or-take i s q 0 (omega p)
+                  ∙ sym (patch-in bs C off q (omega h) (omega (lc, p)) ∙ get_or-take (i + n) s q 0 (omega p)))
+        | inr r2 ↦ elim r2 [
+            inl p ↦
+              let q : ℕ = j - (off + i) in
+              let e : off + i + q ≡ j = omega p in
+              let e2 : off + (i + q) ≡ j = omega p in
+              ap (at (patch P (off + i) B)) (sym e) ∙ patch-in P B (off + i) q (omega (lp, h, k)) (omega (lb, p))
+                ∙ get_or-take n (drop i s) q 0 (omega p) ∙ get_or-drop i s q 0
+                ∙ sym (ap (at (patch bs off C)) (sym e2) ∙ patch-in bs C off (i + q) (omega h) (omega (lc, p))
+                    ∙ get_or-take (i + n) s (i + q) 0 (omega p))
+          | inr p ↦
+              patch-after P B (off + i) j (omega (lp, h, k)) (omega (lb, p)) ∙ patch-after bs A off j (omega h) (omega (la, p))
+                ∙ sym (patch-after bs C off j (omega h) (omega (lc, p))) ] ] ])
+
+pub only-refl : (bs : List ℕ) (g : Geometry) (cs : List ℕ) → OnlyIn bs bs g cs
+only-refl bs g cs = (refl, (λ i l. refl), λ x i c. refl)
+
+pub only-trans : (x y z : List ℕ) (g : Geometry) (cs : List ℕ) → OnlyIn x y g cs → OnlyIn y z g cs → OnlyIn x z g cs
+only-trans x y z g cs p q = (q.0 ∙ p.0, (λ i l. q.1 i l ∙ p.1 i l), λ c i n. q.2 c i n ∙ p.2 c i n)
+
+-- A change within one cluster of the list.
+pub only-one : (x y : List ℕ) (g : Geometry) (cs : List ℕ) (k c : ℕ) → Sound g cs → k < length cs → get_or cs k 0 ≡ c
+  → Outside (spot g c) (spot g c + g.cluster) x y → OnlyIn x y g cs
+only-one x y g cs k c s l e p =
+  let m : 0 < count c cs = member cs k c l e in
+  ( p.0, (λ i h. p.1 i (inl (omega h)))
+  , λ z i n. data-others x y g c z (s.0 c m) i (λ q. absurd (omega (m, n, ap (λ v. count v cs) q))) p )
+
+-- The index of the cluster that a byte of the list is in.
+pub index-of : (n cl a : ℕ) → 1 ≤ cl → a < n * cl → a / cl < n
+index-of n cl a c h =
+  let d = div-add-mod' a cl in
+  let w : (a / cl < n) ⊎ (n ≤ a / cl) = omega in
+  elim w [ inl p ↦ p | inr p ↦ let m : n * cl ≤ a / cl * cl = mul-le-mul_right cl p in absurd (omega (m, d, h)) ]
+
+-- One piece written in the list's bytes.
+pub piece : (x : List ℕ) (g : Geometry) (cs d : List ℕ) (a : ℕ) → Sane g (length x) → Sound g cs
+  → a < length cs * g.cluster → a % g.cluster + length d ≤ g.cluster
+  → bytes_of (put x g (get_or cs (a / g.cluster) 0) (a % g.cluster) d) g cs ≡ patch (bytes_of x g cs) a d
+piece x g cs d a s o h k =
+  let c : 512 ≤ g.cluster = grind (s.0, s.2, s.4) in
+  let l : a / g.cluster < length cs = index-of (length cs) g.cluster a (omega c) h in
+  bytes-put x d g cs (a / g.cluster) (get_or cs (a / g.cluster) 0) (a % g.cluster) s o.0 o.1 l refl k
+    ∙ ap (λ q. patch (bytes_of x g cs) q d) (div-add-mod' a g.cluster)
+
+-- The bytes of a sound list of clusters are fewer than 2 ^ 45.
+pub sound-size : (g : Geometry) (size : ℕ) (cs : List ℕ) → Sane g size → Sound g cs → length cs * g.cluster < 2 ^ 45
+sound-size g size cs s o =
+  let l : length cs ≤ g.clusters = length-most cs g.clusters o.1 (λ x c. in-range g x (o.0 x c)) in
+  let a : length cs * g.cluster ≤ g.clusters * g.cluster = mul-le-mul_right g.cluster l in
+  let b : g.total * g.sector ≤ g.total * 4096 = mul-le-mul_left g.total s.1 in
+  omega (a, b, s.15, s.13)
+
+-- ---- Directories
+
+-- A patch seen through a window of the device.
+pub window-patch : (bs d : List ℕ) (a n off : ℕ) → a + n ≤ length bs → off + length d ≤ n
+  → take n (drop a (patch bs (a + off) d)) ≡ patch (take n (drop a bs)) off d
+window-patch bs d a n off f h =
+  let new : List ℕ = patch bs (a + off) d in
+  let w0 : List ℕ = take n (drop a bs) in
+  let ln : length new ≡ length bs = patch-length bs d (a + off) (omega (f, h)) in
+  let lc : length w0 ≡ n = grind (lengths, f) in
+  let l2 : length (take n (drop a new)) ≡ n = grind (lengths, f, ln) in
+  let l3 : length (patch w0 off d) ≡ n = patch-length w0 d off (omega (lc, h)) ∙ lc in
+  let old_at : (k : ℕ) → k < n → at w0 k ≡ at bs (a + k) = λ k l. get_or-take n (drop a bs) k 0 l ∙ get_or-drop a bs k 0 in
+  ext_get_or 0 (take n (drop a new)) (patch w0 off d) (l2 ∙ sym l3)
+    (λ k q.
+      let l : k < n = omega (q, l2) in
+      let w : (k < off) ⊎ (((off ≤ k) × (k < off + length d)) ⊎ (off + length d ≤ k)) = omega in
+      get_or-take n (drop a new) k 0 l ∙ get_or-drop a new k 0 ∙
+      elim w [
+        inl p ↦
+          patch-before bs d (a + off) (a + k) (omega (f, h)) (omega p) ∙ sym (old_at k l) ∙ sym (patch-before w0 d off k (omega (lc, h)) p)
+      | inr v ↦ elim v [
+          inl p ↦
+            let e : a + k ≡ a + off + (k - off) = omega p in
+            let e2 : k ≡ off + (k - off) = omega p in
+            ap (at new) e ∙ patch-in bs d (a + off) (k - off) (omega (f, h)) (omega p)
+              ∙ sym (ap (at (patch w0 off d)) e2 ∙ patch-in w0 d off (k - off) (omega (lc, h)) (omega p))
+        | inr p ↦
+            patch-after bs d (a + off) (a + k) (omega (f, h)) (omega p) ∙ sym (old_at k l)
+              ∙ sym (patch-after w0 d off k (omega (lc, h)) p) ] ])
+
+-- What a directory's bytes are, by where it is.
+pub dir-region : (bs : List ℕ) (g : Geometry) (d : ℕ) → in_region g d ≡ true
+  → dir_at bs g d ≡ Ok (take g.root_bytes (drop g.root_at bs))
+dir-region bs g d h = grind (h)
+
+pub dir-chain : (bs : List ℕ) (g : Geometry) (d : ℕ) → in_region g d ≡ false
+  → dir_at bs g d ≡ elim (chain bs g (dir_first g d)) [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of bs g cs) ]
+dir-chain bs g d h = go (eqb d 0) (eqb g.kind 32) refl refl
+  where
+    go : (x y : Bool) → eqb d 0 ≡ x → eqb g.kind 32 ≡ y
+      → dir_at bs g d ≡ elim (chain bs g (dir_first g d)) [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of bs g cs) ]
+    go true true p q = rw (p, q) refl
+    go true false p q = absurd (grind (h, p, q))
+    go false y p q = rw p refl
+
+pub dir-clusters : (bs : List ℕ) (g : Geometry) (d : ℕ) (b : List ℕ) → in_region g d ≡ false → dir_at bs g d ≡ Ok b
+  → (cs : List ℕ) × (chain bs g (dir_first g d) ≡ Ok cs) × (b ≡ bytes_of bs g cs)
+dir-clusters bs g d b h k = go (chain bs g (dir_first g d)) refl (sym (dir-chain bs g d h) ∙ k)
+  where
+    go : (r : Result (List ℕ) Error) → chain bs g (dir_first g d) ≡ r
+      → elim r [ Err e ↦ Err e | Ok cs ↦ Ok (bytes_of bs g cs) ] ≡ Ok b
+      → (cs : List ℕ) × (chain bs g (dir_first g d) ≡ Ok cs) × (b ≡ bytes_of bs g cs)
+    go (Err e) q p = absurd (cc p)
+    go (Ok cs) q p = (cs, q, cc (sym p))
+
+pub chain-sound : (bs : List ℕ) (g : Geometry) (n : ℕ) (cs : List ℕ) → chain bs g n ≡ Ok cs → Sound g cs
+chain-sound bs g n cs h = let H = held-facts bs g n cs (inr h) in (H.0, H.1)
+
+-- The table is as it was if the bytes before the root directory are.
+pub table-same : (bs new : List ℕ) (g : Geometry) → Sane g (length bs) → Roomy g → length new ≡ length bs
+  → ((i : ℕ) → i < g.root_at → at new i ≡ at bs i) → (x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw bs g x
+table-same bs new g s r l h x i =
+  let f = (roomy-fits g (length bs) x s r i).1 in
+  let w = slot-in g (length bs) x 0 s f (omega s.18) in
+  let e = le-ext new bs (slot_at g x 0) (slot_at g x 0) (width g) (λ j q. h (slot_at g x 0 + j) (omega (q, w, s.20))) in
+  raw-pull new g x s.5 ∙ ap (λ v. pull g x v) e ∙ sym (raw-pull bs g x s.5)
+
+pub chain-same : (bs new : List ℕ) (g : Geometry) (n : ℕ) (cs : List ℕ)
+  → ((x : ℕ) → in_volume g x ≡ true → raw new g x ≡ raw bs g x) → chain bs g n ≡ Ok cs → chain new g n ≡ Ok cs
+chain-same bs new g n cs h k =
+  let w = chain-links bs g n cs k in
+  rw w.1.1 (links-chain new g n w.1.0 w.0
+    (links-stay bs new g (n ∷ w.1.0) (λ x c. h x (links-in bs g n w.1.0 x w.0 w.1.2 c)) w.1.2))
+
+pub dir-put-chain : (bs new : List ℕ) (g : Geometry) (d off : ℕ) (cs s b : List ℕ) → Sane g (length bs) → Roomy g
+  → in_region g d ≡ false → chain bs g (dir_first g d) ≡ Ok cs → OnlyIn bs new g cs
+  → bytes_of new g cs ≡ patch (bytes_of bs g cs) off s → dir_at bs g d ≡ Ok b → dir_at new g d ≡ Ok (patch b off s)
+dir-put-chain bs new g d off cs s b z r h c o e k =
+  let w = dir-clusters bs g d b h k in
+  let ec : w.0 ≡ cs = cc (sym w.1 ∙ c) in
+  let eb : b ≡ bytes_of bs g cs = w.2 ∙ ap (bytes_of bs g) ec in
+  let t = table-same bs new g z r o.0 (λ i l. o.1 i (omega (l, z.8))) in
+  dir-chain new g d h ∙ rw (chain-same bs new g (dir_first g d) cs t c) (ap Ok (e ∙ ap (λ v. patch v off s) (sym eb)))
+
+pub dir-only-chain : (bs new : List ℕ) (g : Geometry) (d : ℕ) (cs : List ℕ) → Sane g (length bs) → in_region g d ≡ false
+  → chain bs g (dir_first g d) ≡ Ok cs → OnlyIn bs new g cs → DirOnly bs new g d
+dir-only-chain bs new g d cs z h c o =
+  ( o.0, (λ i l. o.1 i (omega (l, z.8))), (λ _ i l. o.1 i l)
+  , λ cs2 k x i n. elim k [
+      inl p ↦ absurd (cc (sym h ∙ p.0))
+    | inr p ↦ let e : cs2 ≡ cs = cc (sym p.1 ∙ c) in o.2 x i (subst (λ v. count x v ≡ 0) e n) ] )
+
+pub dir-only-region : (bs new : List ℕ) (g : Geometry) (d : ℕ) → Sane g (length bs) → in_region g d ≡ true
+  → Outside g.root_at (g.root_at + g.root_bytes) bs new → DirOnly bs new g d
+dir-only-region bs new g d z h o =
+  ( o.0, (λ i l. o.1 i (inl l)), (λ f. absurd (cc (sym h ∙ f)))
+  , λ cs k x i n. same-take-after g.root_at (g.root_at + g.root_bytes) bs new (spot g x) g.cluster o (omega z.8) )
+
+pub dir-only-refl : (bs : List ℕ) (g : Geometry) (d : ℕ) → DirOnly bs bs g d
+dir-only-refl bs g d = (refl, (λ i l. refl), (λ f i l. refl), λ cs k x i n. refl)
+
+-- ---- Growing a directory
+
+pub links-along : (bs : List ℕ) (g : Geometry) (n : ℕ) (t : List ℕ) (j : ℕ) → Links bs g (n ∷ t) → j < length (n ∷ t)
+  → along bs g n j ≡ Ok (get_or (n ∷ t) j 0)
+unfolding Links
+links-along bs g n t zero h l = along-zero bs g n
+links-along bs g n [] (suc j) h l = absurd (omega l)
+links-along bs g n (y ∷ r) (suc j) h l = along-some bs g n j y h.0 ∙ links-along bs g y r j h.1 (omega l)
+
+pub links-last : (bs : List ℕ) (g : Geometry) (cs : List ℕ) → Links bs g cs → step bs g (get_or cs (length cs - 1) 0) ≡ Ok none
+unfolding Links
+links-last bs g [] h = absurd h
+links-last bs g (x ∷ []) h = h
+links-last bs g (x ∷ (y ∷ r)) h =
+  let e : length (x ∷ (y ∷ r)) - 1 ≡ suc (length (y ∷ r) - 1) = omega in
+  ap (λ k. step bs g (get_or (x ∷ (y ∷ r)) k 0)) e ∙ links-last bs g (y ∷ r) h.1
+
+pub joined-chain : (bs new : List ℕ) (g : Geometry) (n p m : ℕ) (cs : List ℕ) → chain bs g n ≡ Ok cs
+  → p ≡ get_or cs (length cs - 1) 0 → raw bs g m ≡ 0 → Joined bs new g p m → chain new g n ≡ Ok (cs ++ (m ∷ []))
+joined-chain bs new g n p m cs h ep zm J =
+  let w = chain-links bs g n cs h in
+  let H = held-facts bs g n cs (inr h) in
+  let t : List ℕ = w.1.0 in
+  let ec : cs ≡ n ∷ t = w.1.1 in
+  let sp : step bs g p ≡ Ok none = ap (step bs g) (ep ∙ ap (λ v. get_or v (length v - 1) 0) ec) ∙ links-last bs g (n ∷ t) w.1.2 in
+  let y = end-last bs g (n ∷ t) (length (n ∷ t) - 1) p w.1.2 omega (ap (λ v. get_or v (length v - 1) 0) (sym ec) ∙ sym ep) sp in
+  let ce : cs ≡ y.0 ++ (p ∷ []) = ec ∙ y.1 in
+  let ca : (z : ℕ) → count z cs ≡ count z y.0 + count z (p ∷ []) = λ z. ap (count z) ce ∙ count-append z y.0 (p ∷ []) in
+  let keep : (z : ℕ) → 0 < count z y.0 → raw new g z ≡ raw bs g z =
+    λ z c.
+      J.2 z (H.0 z (omega (ca z, c))) (λ q. H.2 z (omega (ca z, c)) (ap (raw bs g) q ∙ zm))
+        (λ q. absurd (omega (ca z, c, H.1 z, one-self z p q))) in
+  let gr : Links new g (y.0 ++ (p ∷ (m ∷ []))) = links-grow bs new g y.0 p m keep J.0 J.1 (subst (Links bs g) y.1 w.1.2) in
+  let sh : y.0 ++ (p ∷ (m ∷ [])) ≡ n ∷ (t ++ (m ∷ [])) =
+    sym (append_assoc y.0 (p ∷ []) (m ∷ [])) ∙ ap (λ v. v ++ (m ∷ [])) (sym y.1) in
+  links-chain new g n (t ++ (m ∷ [])) w.0 (subst (Links new g) sh gr) ∙ ap (λ v. Ok (v ++ (m ∷ []))) (sym ec)
+
+-- Zeros over a whole cluster.
+pub zero-cluster : (bs : List ℕ) (g : Geometry) (m : ℕ) → Sane g (length bs) → in_volume g m ≡ true
+  → cluster_bytes (put bs g m 0 (replicate g.cluster 0)) g m ≡ replicate g.cluster 0
+zero-cluster bs g m s i =
+  let Z : List ℕ = replicate g.cluster 0 in
+  let lz : length Z ≡ g.cluster = length-replicate g.cluster 0 in
+  let lc : length (cluster_bytes bs g m) ≡ g.cluster = cluster-length bs g m s i in
+  put-self bs Z g m 0 s i (omega lz) ∙ whole (cluster_bytes bs g m) Z (lc ∙ sym lz)
+  where
+    whole : (a z : List ℕ) → length a ≡ length z → patch a 0 z ≡ z
+    whole a z l =
+      let e : drop (0 + length z) a ≡ [] = drop_of_length-le a (omega l) in
+      ap (λ v. z ++ v) e ∙ append-nil z
+
+pub dir-grown : (x0 x1 x2 x3 : List ℕ) (g : Geometry) (fl : Bool) (d m p : ℕ) (cs : List ℕ) → Opened x0 g → Roomy g
+  → Bytes x2 → in_region g d ≡ false → chain x0 g (dir_first g d) ≡ Ok cs → Taken x0 g fl (Ok m) x1
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x0 x1 → x2 ≡ put x1 g m 0 (replicate g.cluster 0)
+  → p ≡ get_or cs (length cs - 1) 0 → x3 ≡ set_entry x2 g p m → DirGrown x0 x3 g d
+dir-grown x0 x1 x2 x3 g fl d m p cs o r b2 h c T O1 e2 ep e3 =
+  let s0 : Sane g (length x0) = o.1 in
+  let s1 : Sane g (length x1) = sane-stays x0 x1 g _ _ s0 O1 in
+  let H = held-facts x0 g (dir_first g d) cs (inr c) in
+  let w = chain-links x0 g (dir_first g d) cs c in
+  let lp : 0 < length cs = omega (ap length w.1.1) in
+  let pin : 0 < count p cs = member cs (length cs - 1) p (omega lp) (sym ep) in
+  let ip : in_volume g p ≡ true = H.0 p pin in
+  let im : in_volume g m ≡ true = T.0 in
+  let nm : m ≢ p = λ q. H.2 p pin (ap (raw x0 g) (sym q) ∙ T.1) in
+  let E = subst (λ y. Ended x0 y g m) (sym T.2) (ended x0 g m s0 o.2 r im) in
+  let Z : List ℕ = replicate g.cluster 0 in
+  let lz : length Z ≡ g.cluster = length-replicate g.cluster 0 in
+  let O2 : Outside (spot g m) (spot g m + g.cluster) x1 x2 =
+    subst (λ y. Outside (spot g m) (spot g m + g.cluster) x1 y) (sym e2) (put-outside x1 Z g m 0 s1 im (omega lz)) in
+  let s2 : Sane g (length x2) = sane-stays x1 x2 g _ _ s1 O2 in
+  let t2 : (x : ℕ) → in_volume g x ≡ true → raw x2 g x ≡ raw x1 g x = data-table x1 x2 g m s1 r O2 in
+  let fp = roomy-fits g (length x2) p s2 r ip in
+  let fm = roomy-fits g (length x2) m s2 r im in
+  let O3 : Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x2 x3 =
+    subst (λ y. Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x2 y) (sym e3) (set-outside x2 g p m s2 fp.1) in
+  let rp : raw x3 g p ≡ m = ap (λ y. raw y g p) e3 ∙ set-same x2 g p m b2 s2 fp.1 fm.2 in
+  let ot : (x : ℕ) → in_volume g x ≡ true → x ≢ p → raw x3 g x ≡ raw x2 g x =
+    λ x i n. ap (λ y. raw y g x) e3 ∙ set-other x2 g p m x b2 s2 fp.1 (roomy-fits g (length x2) x s2 r i).1 fm.2 n in
+  let J : Joined x0 x3 g p m =
+    ( step-on x3 g (length x2) p m s2 ip im rp
+    , step-end x3 g (length x2) m s2 im (ot m im nm ∙ t2 m im ∙ E.0)
+    , λ x i a n. ot x i n ∙ t2 x i ∙ E.2 x i a ) in
+  let same : (x : ℕ) → in_volume g x ≡ true → x ≢ m → cluster_bytes x3 g x ≡ cluster_bytes x0 g x =
+    λ x i n. table-then-data x2 x3 g x s2 O3 ∙ data-others x1 x2 g m x im i n O2 ∙ table-then-data x0 x1 g x s0 O1 in
+  let zc : cluster_bytes x3 g m ≡ Z =
+    table-then-data x2 x3 g m s2 O3 ∙ ap (λ y. cluster_bytes y g m) e2 ∙ zero-cluster x1 g m s1 im in
+  let nin : (x : ℕ) → 0 < count x cs → x ≢ m = λ x k q. H.2 x k (ap (raw x0 g) q ∙ T.1) in
+  λ cs2 k.
+    let ec : cs2 ≡ cs = elim k [ inl q ↦ absurd (cc (sym h ∙ q.0)) | inr q ↦ cc (sym q.1 ∙ c) ] in
+    rw ec
+      ( m
+      , inr (h, joined-chain x0 x3 g (dir_first g d) p m cs c ep T.1 J)
+      , im , T.1
+      , bytes_of-snoc x3 g cs m
+          ∙ rw (zc, bytes-same x0 x3 g cs (λ x q. same x (H.0 x q) (nin x q))) refl
+      , λ x i n.
+          let ca = count-append x cs (m ∷ []) in
+          let am : x ≢ m = λ q. absurd (omega (ca, n, one-self x m q)) in
+          let ap2 : x ≢ p = λ q. absurd (omega (ca, n, ap (λ v. count v cs) q, pin)) in
+          (J.2 x i am ap2, same x i am) )
+  where
+    bytes_of-snoc : (bs : List ℕ) (g : Geometry) (cs : List ℕ) (c : ℕ)
+      → bytes_of bs g (cs ++ (c ∷ [])) ≡ bytes_of bs g cs ++ cluster_bytes bs g c
+    bytes_of-snoc bs g cs c = bytes-append bs g cs (c ∷ []) ∙ ap (λ v. bytes_of bs g cs ++ v) (one bs g c)
+      where
+        one : (bs : List ℕ) (g : Geometry) (c : ℕ) → bytes_of bs g (c ∷ []) ≡ cluster_bytes bs g c
+        one bs g c = unfold bytes_of in append-nil (cluster_bytes bs g c)
+
+-- ---- Freeing
+
+pub freed-none : (bs : List ℕ) (g : Geometry) → Freed bs bs g []
+freed-none bs g = ((λ x c. absurd (omega (count-nil x, c))), λ x i c. refl)
+
+pub freed-more : (x0 x : List ℕ) (g : Geometry) (a : List ℕ) (c : ℕ) → Sane g (length x) → Bytes x → Roomy g
+  → ((z : ℕ) → 0 < count z a → in_volume g z ≡ true) → in_volume g c ≡ true → Freed x0 x g a
+  → Freed x0 (set_entry x g c 0) g (a ++ (c ∷ []))
+freed-more x0 x g a c s b r ia ic F =
+  let fc = roomy-fits g (length x) c s r ic in
+  let same = set-same x g c 0 b s fc.1 omega in
+  let ot : (z : ℕ) → in_volume g z ≡ true → z ≢ c → raw (set_entry x g c 0) g z ≡ raw x g z =
+    λ z i n. set-other x g c 0 z b s fc.1 (roomy-fits g (length x) z s r i).1 omega n in
+  ( (λ z k.
+      let w : (z ≡ c) ⊎ (z ≢ c) = eq-or z c in
+      elim w [
+        inl q ↦ ap (raw (set_entry x g c 0) g) q ∙ same
+      | inr n ↦
+          let ka : 0 < count z a = omega (count-append z a (c ∷ []), count-skip z c [] n, count-nil z, k) in
+          ot z (ia z ka) n ∙ F.0 z ka ])
+  , λ z i k.
+      let ca = count-append z a (c ∷ []) in
+      ot z i (λ q. absurd (omega (ca, k, one-self z c q))) ∙ F.1 z i (omega (ca, k)) )
+  where
+    eq-or : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+    eq-or a b = let w : (a ≡ b) ⊎ ((a < b) ⊎ (b < a)) = omega in
+      elim w [ inl q ↦ inl q | inr r ↦ inr (λ q. absurd (elim r [ inl l ↦ omega (l, q) | inr l ↦ omega (l, q) ])) ]
+
+-- What growing a directory leaves behind an error: at most a cluster that was free has changed.
+pub dir-spared : (old new : List ℕ) (g : Geometry) (d m : ℕ) → raw old g m ≡ 0 → length new ≡ length old
+  → ((i : ℕ) → g.root_at ≤ i → i < g.data_at → at new i ≡ at old i)
+  → ((x : ℕ) → in_volume g x ≡ true → x ≢ m → cluster_bytes new g x ≡ cluster_bytes old g x) → DirSpared old new g d
+dir-spared old new g d m z l r h =
+  (l, r, λ cs k x i n u. h x i (λ q. absurd (u (ap (raw old g) q ∙ z))))
+
+pub dir-spared-table : (old new : List ℕ) (g : Geometry) (d : ℕ) → Sane g (length old)
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) old new → DirSpared old new g d
+dir-spared-table old new g d s o =
+  (o.0, (λ i a b. o.1 i (inr (omega (a, s.20)))), λ cs k x i n u. table-then-data old new g x s o)
+
+pub count-take : (x : ℕ) (cs : List ℕ) (n : ℕ) → 0 < count x (take n cs) → 0 < count x cs
+count-take x cs n h =
+  let e : cs ≡ take n cs ++ drop n cs = sym (take-append-drop n cs) in
+  omega (h, count-append x (take n cs) (drop n cs), ap (count x) e)
+
+pub count-drop : (x : ℕ) (cs : List ℕ) (n : ℕ) → 0 < count x (drop n cs) → 0 < count x cs
+count-drop x cs n h =
+  let e : cs ≡ take n cs ++ drop n cs = sym (take-append-drop n cs) in
+  omega (h, count-append x (take n cs) (drop n cs), ap (count x) e)

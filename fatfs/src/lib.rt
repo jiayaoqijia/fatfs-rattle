@@ -1,7 +1,7 @@
 // Copyright 2026 The fatfs-rattle Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! FAT12, FAT16 and FAT32 volumes with long names, read from a device of bytes.
+//! FAT12, FAT16 and FAT32 volumes with long names, on a device of bytes.
 //!
 //! `specs/Boot.antt` says what a boot sector says, `specs/Table.antt` what the chains of clusters are,
 //! `specs/Entries.antt` what a directory's bytes hold, and `specs/Tree.antt` what is on a volume. The contracts say
@@ -67,6 +67,23 @@ pub enum Error {
     IsDir,
     /// A directory was asked for, and the name is a file.
     NotDir,
+    /// No cluster is free.
+    Full,
+    /// The root directory of FAT12 and FAT16 has room for only so many entries, and they are all in use.
+    RootFull,
+    /// The name can't be the name of a file: it is empty, too long, no UTF-8, ends in a dot or a space, or has a
+    /// character that FAT doesn't allow.
+    Name,
+    /// The directory already has an entry of that name.
+    Exists,
+    /// The directory still has entries.
+    NotEmpty,
+    /// A directory can't move into itself.
+    IntoItself,
+    /// A file can't grow past 4294967295 bytes.
+    TooBig,
+    /// The table is too small for the volume's clusters, so nothing is written.
+    SmallTable,
 }
 
 mod boot;
@@ -74,8 +91,13 @@ mod table;
 mod dir;
 mod read;
 mod file;
+mod write;
+mod change;
+mod edit;
+mod ops;
 pub use dir::Entry;
 pub use file::File;
+pub use ops::Handle;
 
 use std::marker::Model;
 use boot::{le_at, read_geometry};
@@ -99,15 +121,31 @@ pub trait Device {
     /// Whether reads, writes and syncs may fail.
     ghost faulty: { Self → Bool };
 
-    /// The number of bytes.
+    /// The number of bytes. For proofs: each is below 256.
     fn size(&self) -> u64
-        ensures { result ≡ length (bytes self.now) };
+        ensures { result ≡ length (bytes self.now) }
+        ensures small { specs.Bytes (bytes self.now) };
 
     /// Reads the bytes from `off` on into `buf`.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), Error>
         requires { off + length buf.old ≤ length (bytes self.now) }
         ensures { length buf.new ≡ length buf.old }
         ensures { specs.ReadAt (bytes self.now) (faulty self.now) off (length buf.old) result buf.new };
+
+    /// Writes `data` at `off`. A write that fails may leave anything in the bytes it was to write, and nothing else.
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), Error>
+        requires { off + length data.now ≤ length (bytes self.old) }
+        ensures {
+            (faulty self.new ≡ faulty self.old) × specs.Wrote (bytes self.old) (log self.old) (faulty self.old) off data.now
+              result (bytes self.new) (log self.new)
+        };
+
+    /// Makes what reads see durable.
+    fn sync(&mut self) -> Result<(), Error>
+        ensures {
+            (faulty self.new ≡ faulty self.old) × specs.Synced (bytes self.old) (log self.old) (faulty self.old) result
+              (bytes self.new) (log self.new)
+        };
 }
 
 /// A device in memory, which never fails.
@@ -135,6 +173,19 @@ impl Device for MemDevice {
             buf[i] = self.data[o + i];
             i += 1;
         }
+        Ok(())
+    }
+
+    #[total]
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), Error> {
+        write::overwrite(&mut self.data, off as usize, data);
+        self.log.push(Event::Write(off, write::copy(data)));
+        Ok(())
+    }
+
+    #[total]
+    fn sync(&mut self) -> Result<(), Error> {
+        self.log.push(Event::Sync);
         Ok(())
     }
 }
@@ -172,31 +223,34 @@ pub struct Geometry {
     data_at: u64,
     clusters: u64,
     total: u64,
+    copies: u64,
+    copy_size: u64,
 }
 
 impl Model for Geometry {
     ghost Value = { specs.Geometry };
     ghost Geometry = {
-        λ sector per_cluster cluster kind fat_at root_at root_bytes root_cluster data_at clusters total.
+        λ sector per_cluster cluster kind fat_at root_at root_bytes root_cluster data_at clusters total copies copy_size.
           record { sector = sector; per_cluster = per_cluster; cluster = cluster; kind = kind; fat_at = fat_at;
                    root_at = root_at; root_bytes = root_bytes; root_cluster = root_cluster; data_at = data_at;
-                   clusters = clusters; total = total }
+                   clusters = clusters; total = total; copies = copies; copy_size = copy_size }
     };
 }
 
-/// A FAT volume on a device: the device, and what its boot sector says.
+/// A FAT volume on a device: the device, what its boot sector says, and where to look for a free cluster next.
 #[derive(Drop)]
 #[keyed_by(Device)]
 pub struct FileSystem<D: Device> {
     dev: D,
     g: Geometry,
-    ghost good: { (specs.volume (D-Device.bytes dev) ≡ Ok g) × specs.Sane g (length (D-Device.bytes dev)) },
+    next: u64,
+    ghost good: { specs.Opened (D-Device.bytes dev) g },
 }
 
 /// What clauses see of a volume: its device and what the boot sector says.
 impl<D: Device> Model for FileSystem<D> {
     ghost Value = { D × specs.Geometry };
-    ghost FileSystem = { λ dev g. (dev, g) };
+    ghost FileSystem = { λ dev g next. (dev, g) };
 }
 
 impl<D: Device + Drop> FileSystem<D> {
@@ -210,7 +264,7 @@ impl<D: Device + Drop> FileSystem<D> {
         ensures err { (e : _) → result ≡ Err e → specs.Got (D-Device.faulty dev) (Err e) (specs.volume (D-Device.bytes dev)) }
     {
         match read_geometry(&dev) {
-            Ok(g) => Ok(FileSystem { dev, g }),
+            Ok(g) => Ok(FileSystem { dev, g, next: 2 }),
             Err(e) => Err(e),
         }
     }
@@ -272,6 +326,119 @@ impl<D: Device + Drop> FileSystem<D> {
         }
     {
         file::read(self, file, n)
+    }
+
+    /// Makes an empty file at a path from `dir`, whose directory must be there.
+    #[total]
+    pub fn create_file(&mut self, dir: &Dir, path: &[u8]) -> Result<Handle, Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures fresh { (h : _) → result ≡ Ok h → specs.Fresh h }
+        ensures done { (h : _) → result ≡ Ok h → specs.Created (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 dir.now path.now h }
+    {
+        ops::create_file(self, dir.first, path)
+    }
+
+    /// The file at a path from `dir`, for reading and writing, at its start.
+    #[total]
+    pub fn open_rw(&self, dir: &Dir, path: &[u8]) -> Result<Handle, Error>
+        ensures fresh { (h : _) → result ≡ Ok h → specs.Fresh h }
+        ensures done { (h : _) → result ≡ Ok h → specs.OpenedAt (D-Device.bytes self.now.0) self.now.1 dir.now path.now h }
+    {
+        ops::open(self, dir.first, path)
+    }
+
+    /// Writes all of `data` at the handle's position. The file's entry is written by `save`.
+    #[total]
+    pub fn write_all(&mut self, h: &mut Handle, data: &[u8]) -> Result<(), Error>
+        requires { specs.Usable (D-Device.bytes self.old.0) self.old.1 h.old.file }
+        ensures {
+            (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0)
+              × (h.new.dir ≡ h.old.dir) × (h.new.at ≡ h.old.at)
+        }
+        ensures written {
+            (u : _) → result ≡ Ok u
+              → specs.WrittenAll (D-Device.bytes self.old.0) self.old.1 h.old.file data.now (D-Device.bytes self.new.0) h.new.file
+        }
+        ensures kept { (u : _) → result ≡ Ok u → specs.Usable (D-Device.bytes self.new.0) self.old.1 h.new.file }
+        ensures spared { specs.SparedAll (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.file }
+    {
+        file::write_all(self, &mut h.file, data)
+    }
+
+    /// Writes the size and the first cluster that writing gave the file to its entry in its directory.
+    #[total]
+    pub fn save(&mut self, h: &mut Handle) -> Result<(), Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures done {
+            (u : _) → result ≡ Ok u → specs.ResizedIn (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.dir
+              h.old.at h.old.file.first h.old.file.size
+        }
+        ensures kept {
+            (u : _) → result ≡ Ok u → specs.TableKept (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.dir
+              × specs.Extended (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.dir
+        }
+        ensures elsewhere { specs.Elsewhere (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old.dir }
+        ensures same { h.new ≡ record h.old { file = record h.old.file { known = false } } }
+    {
+        ops::save(self, h)
+    }
+
+    /// Ends the file at the handle's position, in its entry too, and frees the clusters after it.
+    #[total]
+    pub fn truncate(&mut self, h: &mut Handle) -> Result<(), Error>
+        requires { h.old.file.pos ≤ h.old.file.size }
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures fresh { (u : _) → result ≡ Ok u → specs.Fresh h.new }
+        ensures done { (u : _) → result ≡ Ok u → specs.Cut (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 h.old h.new }
+    {
+        ops::truncate(self, h)
+    }
+
+    /// Makes an empty directory at a path from `dir`.
+    #[total]
+    pub fn create_dir(&mut self, dir: &Dir, path: &[u8]) -> Result<Dir, Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures done { (m : _) → result ≡ Ok m → specs.CreatedDir (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 dir.now path.now m }
+    {
+        match ops::create_dir(self, dir.first, path) {
+            Ok(first) => Ok(Dir { first }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the file or the empty directory at a path from `dir`.
+    #[total]
+    pub fn remove(&mut self, dir: &Dir, path: &[u8]) -> Result<(), Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures done { (u : _) → result ≡ Ok u → specs.Removed (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 dir.now path.now }
+    {
+        ops::remove(self, dir.first, path)
+    }
+
+    /// Gives the file or directory at a path from `dir` the path `to` from `to_dir`, where nothing may be yet.
+    #[total]
+    pub fn rename(&mut self, dir: &Dir, path: &[u8], to_dir: &Dir, to: &[u8]) -> Result<(), Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures done { (u : _) → result ≡ Ok u → specs.Renamed (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 dir.now path.now to_dir.now to.now }
+    {
+        ops::rename(self, dir.first, path, to_dir.first, to)
+    }
+
+    /// Writes the hints of FAT32, and makes every write so far durable.
+    #[total]
+    pub fn flush(&mut self) -> Result<(), Error>
+        ensures { (self.new.1 ≡ self.old.1) × (D-Device.faulty self.new.0 ≡ D-Device.faulty self.old.0) }
+        ensures kept { specs.HintsOnly (D-Device.bytes self.old.0) (D-Device.bytes self.new.0) self.old.1 }
+    {
+        ops::flush(self)
+    }
+
+    /// The device, which holds all that was written.
+    #[total]
+    pub fn device(&self) -> &D
+        ensures { result.now ≡ self.now.0 }
+    {
+        &self.dev
     }
 
     /// The number of free clusters, counted in the active table.

@@ -5,7 +5,7 @@
 <h1 align="center">fatfs-rattle</h1>
 
 <p align="center">
-  <strong>A reader of FAT12, FAT16 and FAT32 volumes with long names, with proofs. It doesn't write yet.</strong>
+  <strong>FAT12, FAT16 and FAT32 volumes with long names, read and written, with proofs.</strong>
   <br />
   The Rust crate <a href="https://github.com/rafalh/rust-fatfs"><code>fatfs</code></a>, rewritten in <a href="https://github.com/anthropics/rattle">Rattle</a>
 </p>
@@ -14,6 +14,7 @@
   <a href="#formal-verification"><img src="https://img.shields.io/badge/proofs-machine--checked-brightgreen" alt="proofs: machine-checked" /></a>
   <img src="https://img.shields.io/badge/unsafe-none-brightgreen" alt="unsafe: none" />
   <img src="https://img.shields.io/badge/axioms-none-brightgreen" alt="axioms: none" />
+  <a href="#tests"><img src="https://img.shields.io/badge/tested%20against%20Linux-13%2C362%20changes-blue" alt="tested against Linux: 13,362 changes" /></a>
   <a href="#tests"><img src="https://img.shields.io/badge/tested%20against%20fatfs%200.3.6-12%2C744%20answers-blue" alt="tested against fatfs 0.3.6: 12,744 answers" /></a>
   <a href="#security"><img src="https://img.shields.io/badge/status-research%2C%20unaudited-orange" alt="status: research, unaudited" /></a>
 </p>
@@ -45,34 +46,42 @@
 > nobody has audited this code for security. The interface may change without notice.
 
 > [!IMPORTANT]
-> **Proved:** each reading function, `FileSystem::new`, `iter`, `open_dir`, `open_file`, `read` and `stats`, gives
-> exactly what a definition over the device's bytes gives, for any bytes at all, damaged or not. On any bytes it ends
-> with an error or an answer, never a panic, a read outside the device or an endless loop, even where a table holds a
-> ring. The tree of a volume, every path with the bytes of each file, is defined from the same pieces, and theorems
-> join the two: `iter` of a directory gives the entries of the bytes that the tree reads for it, and on a volume that
-> opens, `read` at any position of a file gives the tree's bytes there. A file keeps the cluster it is at, with the
-> invariant that it is the chain's cluster at that place, so reading a file of n clusters takes n steps of the chain.
-> **Only tested:** that a walk of the whole volume with `iter` and `open_dir` gives exactly the tree, since each step
-> is proved but the whole walk is not; and that the definition reads a volume as Linux does. Images made by `mkfs.fat`
-> and filled by Linux list the same 2,066 paths, sizes and bytes here as through Linux's vfat driver, and 12,744
-> answers are the same as the crate's.
-> **Missing:** writing (`create_file`, `create_dir`, `write`, `truncate`, `remove`, `rename`, `flush`), so this is a
-> reader only; time stamps, the volume label, FSInfo, partition tables and exFAT; and a device other than memory, though the
-> trait `Device` is public. **Differs:** names are compared ignoring the case of ASCII letters only; empty parts of a
-> path are passed over, and `.` and `..` are not steps of a path; `seek` stops at the size; `read` gives at most the
-> rest of one cluster; and the kind of FAT is decided as Linux decides it, so a FAT32 with few clusters opens.
-> **Limits:** a whole image is held in memory. Timings of n, 2n and 4n grow about twice for each doubling, for every
-> construct of the format: see [Tests](#tests).
+> **Proved, reading:** `FileSystem::new`, `iter`, `open_dir`, `open_file`, `read` and `stats` each give exactly what a
+> definition over the device's bytes gives, for any bytes at all, damaged or not.
+> **Proved, writing:** after `write_all` and `save`, the file reads as the bytes it had with the written ones over them
+> or after them, if its chain is whole and it shares no cluster with its directory, as on every good volume.
+> `create_file`, `create_dir`, `remove`, `rename`, `truncate` and `save` change the directory's list of entries by
+> exactly the one entry they should. A cluster is only taken if it was free. Every cluster in use that belongs neither
+> to the file nor to its directories keeps its data and its place in its chain. If the device fails in the middle of
+> `write_all` or `save`, that data is still safe.
+> **Proved for all functions:** on any bytes they end with an error or an answer, never a panic, a read or write outside
+> the device or an endless loop.
+> **Only tested:** that the definition reads and writes a volume as Linux does; that a change is made when it should be,
+> since the contracts allow a refusal; and that a whole good volume stays good. In 72 random scripts, 13,362 changes made
+> here and by Linux's own vfat driver gave the same trees and bytes, and `fsck.fat` found nothing in any volume written
+> here.
+> **Missing:** any promise about a crash, since FAT has no journal; time stamps (every entry gets January 1, 1980), the
+> volume label, `format_volume`, partition tables and exFAT; and a device other than memory, though the trait `Device` is
+> public. **Differs:** names are compared ignoring the case of ASCII letters only, so `rename` can't change just the case
+> of a name; `rename` never replaces a file; a file's new size is in its directory only after `save`; empty parts of a
+> path are passed over, and `.` and `..` are not steps of a path; `seek` stops at the size; and the kind of FAT is
+> decided as Linux decides it, so a FAT32 with few clusters opens.
+> **Limits:** a whole image is held in memory. Each change of a directory reads all of it, so making n files in one
+> directory takes time in proportion to n². See [Tests](#tests).
 
 ## Features
 
 - Reads FAT12, FAT16 and FAT32, with long names in UTF-16 given as UTF-8, and short names with their case flags.
 - Lists directories, opens files and directories by path from any directory, reads and seeks, and counts free
   clusters.
-- Every function is an equation with the definition in [`fatfs/specs`](fatfs/specs), for any bytes, and ends on any
-  bytes: a stick from a stranger can't make it panic, read outside the image or loop.
+- Makes, writes, truncates, renames and removes files and directories, with long names and the short names that go with
+  them, in every copy of the table that the volume keeps.
+- Every function has a contract over the device's bytes, in terms of the definition in [`fatfs/specs`](fatfs/specs),
+  and ends on any bytes: a stick from a stranger can't make it panic, leave the image or loop.
+- A change of a directory is made in memory first and read back with the proved reader. Only if exactly the right entry
+  changed is it written.
 - A file keeps its place in its chain, so reading it through costs time in proportion to its size.
-- The device is a trait with a ghost history of writes and syncs, for writing, which is missing so far.
+- The device is a trait with a ghost history of its writes and syncs.
 - No `unsafe`, no axioms, no dependencies but Rattle's standard library.
 
 ## Quickstart
@@ -100,7 +109,7 @@ cd fatfs-rattle
 bazel build //...
 bazel run //example
 
-# Images read here, through Linux, and with the Rust crate; damaged copies of them
+# Images read here, through Linux, and with the Rust crate; damaged copies; random changes made here and by Linux
 tests/run.sh build/test
 
 # The benchmark, here and with the Rust crate, on one of the images
@@ -157,11 +166,24 @@ loop {
 }
 ```
 
+and change it:
+
+```rattle
+let mut fs = FileSystem::new(MemDevice::from_bytes(image))?;
+let root = fs.root_dir();
+fs.create_dir(&root, b"Logs")?;
+let mut h = fs.create_file(&root, b"Logs/Long name of today.txt")?;
+fs.write_all(&mut h, b"started\n")?;
+fs.save(&mut h)?;                        // the size goes to the directory
+fs.rename(&root, b"notes.txt", &root, b"Logs/notes.txt")?;
+fs.flush()?;                             // FAT32's count of free clusters, and a sync
+let image = fs.device().contents();
+```
+
 ## Formal verification
 
 Rattle checks a proof for each program that it builds. Each public function has a contract in
-[`fatfs/src/lib.rt`](fatfs/src/lib.rt), and the contracts name the definitions in [`fatfs/specs`](fatfs/specs). They fit
-on three pages:
+[`fatfs/src/lib.rt`](fatfs/src/lib.rt), and the contracts name the definitions in [`fatfs/specs`](fatfs/specs):
 
 | Definition | What it says |
 |:--|:--|
@@ -170,10 +192,12 @@ on three pages:
 | [`Entries.antt`](fatfs/specs/Entries.antt) | The entries of a directory's bytes: short names, long names joined to their short entry by its checksum, attributes, first cluster and size |
 | [`Read.antt`](fatfs/specs/Read.antt) | What each reading function gives: the entries of a directory, a step along a path, the bytes of a file at a position, the free clusters |
 | [`Tree.antt`](fatfs/specs/Tree.antt) | Everything on a volume as a tree of paths with the bytes of each file, and what makes a volume good |
+| [`Write.antt`](fatfs/specs/Write.antt) | What a write leaves: bytes over bytes, an entry of the table in each copy, a file's clusters and bytes, a directory's bytes |
+| [`Edit.antt`](fatfs/specs/Edit.antt) | What each change by path does to the entries of the directories, step by step |
 
 ### What is proved
 
-**Each function is an equation with its definition, for any bytes.** If the device's bytes are `bs` and the boot sector
+**Each reading function is an equation with its definition, for any bytes.** If the device's bytes are `bs` and the boot sector
 gives the numbers `g`, then `iter` gives `entries_at bs g d`, `open_dir` and `open_file` give `open_dir` and `open_at`
 of the path, `read` gives `read_file bs g first size pos n`, and `stats` gives `free bs g`. A device that may fail can
 also give `Error::Io` instead; a `MemDevice` never fails. `FileSystem::new` gives an error exactly when `volume bs` of
@@ -182,15 +206,33 @@ limits, and its regions lie in order within the device.
 
 **No promise rests on the volume being good.** Real sticks often have clusters that no file holds, or two names in a
 directory that differ only in case. The contracts hold for those as for any bytes. `Good` in
-[`Tree.antt`](fatfs/specs/Tree.antt) says what writing will need and keep: every chain ends where its size says, no two
-share a cluster, every cluster in use is in a chain, no two names in a directory clash, and the copies of the table
-are alike if mirroring is on, or only the active one counts if it is off. The reader reads the active copy.
+[`Tree.antt`](fatfs/specs/Tree.antt) says what a good volume is: every chain ends where its size says, no two share a
+cluster, every cluster in use is in a chain, and no two names in a directory clash. The code reads the active copy of the
+table, and writes every copy that the volume keeps up to date.
 
 **The tree is what the functions read.** The theorems in [`fatfs/specs/Lemmas`](fatfs/specs/Lemmas) join the
 definition of the tree to the functions: `iter-of-entry` and `iter-of-root` say that `iter` gives the entries of the
 bytes that the tree reads for a directory, and `read-in-tree` that on a volume that opens, a `read` at any position of a
 file whose bytes the tree reads as `c` gives the bytes of `c` there. The [example](example/src/head.rt) proves its own
 contract with `read-in-tree`.
+
+**What was written is what is read.** `write-then-read` in [`Steps.antt`](fatfs/specs/Lemmas/Steps.antt) joins
+`write_all` and `save` to the reader: the bytes that the tree reads for the file's entry are the old ones with the
+written ones over them or after them. It asks that the file's chain ends, that it is long enough for the file's size,
+and that the file and its directory share no cluster.
+
+**A change touches only what it should.** `write_all` says of every cluster outside the file that its entry in the table
+and its data are as before, and that the clusters the file gained were free. The changes of a directory say the same
+of every cluster in use that isn't the directory's, and give the new list of entries: the old one with one entry
+added, dropped or resized. `removed-whole` puts the steps of `remove` together: the entry is gone, its clusters are free,
+and all other clusters in use have the entry and the data that they had.
+
+For the other changes, `created-others`, `made-dir-others`, `cut-others` and `renamed-others` say what every other cluster
+in use keeps.
+
+**If the device fails, others are safe.** Whatever a failed `write_all` or `save` leaves in the bytes it was to write, the
+data of every cluster in use that isn't the file's or the directory's is as before. The table may be left changed in
+part.
 
 **Reading costs a step per cluster.** A `File` keeps the cluster it is at, and `read`'s contract keeps the invariant
 that this is the chain's cluster at that index. Reading on goes one step along the chain; only a seek backwards starts
@@ -206,6 +248,9 @@ and path. Each chain is followed for at most as many steps as the volume has clu
 |:--|:--|
 | Does the definition read a volume as Linux does? | It follows the layout of the format, and the tests compare with Linux and with the crate |
 | Does a walk with `iter` and `open_dir` over the whole volume give exactly `tree`? | Each step is proved; the tests walk whole volumes |
+| Does a whole good volume stay good, and does every other path keep its place in `tree`? | Each change says what it leaves of every cluster; the tests compare whole trees with Linux, and run `fsck.fat` |
+| Is a change made whenever it could be? | A contract allows an error. The random scripts are refused here exactly when Linux refuses them |
+| What does a crash leave? | Nothing is promised. The order of writes puts data before the table and the table before the directory |
 | Is it fast? | [Benchmarks](#benchmarks) and timings of n, 2n and 4n; nothing is proved |
 
 [SOUNDNESS.md](SOUNDNESS.md) says what the proofs rest on, and why there is no clause about crashes.
@@ -216,7 +261,7 @@ Lines, without comments and blank ones:
 
 | Code | Contracts | Specification | Proofs |
 |--:|--:|--:|--:|
-| 1,190 | 196 | 530 | 1,804 |
+| 2,660 | 586 | 824 | 6,037 |
 
 The definition came first, as a function from the device's bytes to a tree of names and contents, and each function's
 contract is then one equation with a part of it. The hardest part to state was a ring in the table: a chain is followed
@@ -225,6 +270,11 @@ with fuel of as many steps as the volume has clusters, so every definition ends,
 The theorem that a read gives the tree's bytes needed the most lemmas: that the clusters of a file's chain are the ones
 that `along` reaches from its start, that each lies within the device and is a whole cluster long, and so that the bytes
 at a position are those of the cluster at that position divided by the cluster's size.
+
+For writing, the longest proofs are about chains: that a chain has no cluster twice and so never outgrows the volume,
+that it grows by one free cluster at its end, and that all other chains stay. Entries of FAT12 share bytes with their
+neighbours, which took a case of its own. For directories the proof is short, because the code checks each change
+with the reader that was already proved, instead of a proof about how long names are encoded.
 
 ## Design
 
@@ -253,6 +303,25 @@ names: a path only goes down.
 **Files.** A file is its first cluster, its size, its position, and the cluster it is at. `read` gives the bytes from
 the position to the end of the file, of the room asked for or of the cluster, whichever comes first, and moves on.
 
+**Changes.** A change of a directory reads the directory, makes the new bytes in memory, reads the entries of both and
+compares them. If exactly the right entry was added, dropped or changed, the changed part is written. New data and new
+clusters are written before the entry that names them, and an entry goes before its clusters are freed.
+
+```mermaid
+flowchart LR
+    a["bytes of the directory"] --> n["new bytes,<br/>in memory"]
+    a --> e1["entries before"]
+    n --> e2["entries after,<br/>by the proved reader"]
+    e1 --> c{"only the<br/>right entry<br/>changed?"}
+    e2 --> c
+    c -->|yes| w["write"]
+    c -->|no| x["error,<br/>nothing written"]
+    classDef good fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1b
+    classDef bad fill:#ffe3e3,stroke:#c92a2a,color:#1b1b1b
+    class w good
+    class x bad
+```
+
 ## API
 
 | Rust crate | Here |
@@ -265,12 +334,17 @@ the position to the end of the file, of the room asked for or of the cluster, wh
 | `file.read(&mut buf)` | `fs.read(&mut file, n)`, a `Vec<u8>` |
 | `file.seek(SeekFrom::Start(pos))` | `file.seek(pos)` |
 | `fs.stats()?.free_clusters()` | `fs.stats()` |
-| `io::Error` | `fatfs::Error`: `Io`, `Boot`, `Chain`, `Short`, `Loop`, `NotFound`, `IsDir`, `NotDir` |
+| `dir.create_file(path)`, `dir.create_dir(path)` | `fs.create_file(&dir, path)`, `fs.create_dir(&dir, path)`. An existing file isn't opened: `Exists` |
+| `file.write_all(&buf)`, then `flush` or drop | `fs.write_all(&mut h, &buf)`, then `fs.save(&mut h)`, with an `h` from `create_file` or `open_rw` |
+| `file.truncate()` | `fs.truncate(&mut h)`, at the position |
+| `dir.remove(path)`, `dir.rename(from, &dir2, to)` | `fs.remove(&dir, path)`, `fs.rename(&dir, from, &dir2, to)` |
+| `fs.unmount()` | `fs.flush()` |
+| `io::Error` | `fatfs::Error`: `Io`, `Boot`, `Chain`, `Short`, `Loop`, `NotFound`, `IsDir`, `NotDir`, `Full`, `RootFull`, `Name`, `Exists`, `NotEmpty`, `IntoItself`, `TooBig`, `SmallTable` |
 
 ### What is missing
 
-- Writing: `create_file`, `create_dir`, `write`, `truncate`, `remove`, `rename` and `flush`, and `format_volume`.
-- Time stamps, the volume label and the FSInfo sector.
+- `format_volume`, time stamps and the volume label. New entries are dated January 1, 1980.
+- A `rename` that replaces a file, or that changes only the case of a name.
 - A device other than memory: a file on disk or a block device. The trait `Device` is public, with its contracts.
 - Partition tables: an image must start with its boot sector. exFAT.
 - `SeekFrom::End` and `SeekFrom::Current`, and code pages other than the one the definition reads short names with.
@@ -312,6 +386,7 @@ help with the language and its proofs, so install them too.
 | [`tests/images`](tests/images) | Images made by `mkfs.fat` and filled by Linux, and two small ones to start from |
 | [`tests/oracle`](tests/oracle) | A Rust program that writes the crate's answers on those images |
 | [`tests/vector_test`](tests/vector_test) | The proved program that replays them, lists images and reads damaged ones |
+| [`tests/write_test`](tests/write_test) | The proved program that runs scripts of changes on an image |
 | [`tests/growth`](tests/growth) | Timings of n, 2n and 4n for each construct |
 | [`bench`](bench) | The benchmark, here and in Rust |
 
@@ -345,6 +420,33 @@ Damaged copies of each image must each open or be refused, and then list and rea
 bytes changed in the first 256 KB, where the boot sector, the table and the first directories are; small cluster
 numbers written there, which make rings and chains that share clusters; bytes changed anywhere; or a cut end. Of 2,000
 copies, 1,500 opened and were read through, 500 were refused, 344,071 entries were read, and every one ended.
+
+### Changes
+
+[`tests/images/changes.sh`](tests/images/changes.sh) makes empty volumes with `mkfs.fat`, FAT12, FAT16 and FAT32, each with
+two sizes of cluster, and random scripts of changes: files and directories made, written at the start, in the middle and
+at the end, truncated, moved and removed, with short, long, Japanese and 255-character names, and names that clash with
+others' short names. Each script runs here and, through a loop mount, in Linux's vfat driver. The same changes must go
+well, `fsck.fat -n` must find nothing in the volume written here, and Linux must read the same tree and bytes from both.
+
+```
+72 scripts, 13362 changes made and 9072 refused, 0 scripts with a difference
+```
+
+[`tests/images/full.sh`](tests/images/full.sh) fills volumes and root directories until nothing fits, removes half and fills
+them again. What is left passes `fsck.fat` each time. It then times n, 2n and 4n of three kinds of work on a FAT32 volume
+with 512-byte clusters:
+
+| Work | n | 2n | 4n |
+|:--|--:|--:|--:|
+| Making 250 files in one directory | 58 ms | 216 ms | 900 ms |
+| Writing one file of 8 MB | 39 ms | 67 ms | 140 ms |
+| 250 times: open a file, write 20 KB at its end, save | 32 ms | 68 ms | 193 ms |
+
+Each new file reads its whole directory twice, so many files in one directory cost time in proportion to n². Opening a
+file and going to its end costs a step for each of its clusters.
+
+### Growth of reading
 
 The timings in [`tests/growth`](tests/growth) take n, 2n and 4n copies of one piece of each construct, in images that
 Linux fills, and time only the walk, the opening or the reads, the best of 7 rounds:
@@ -395,15 +497,22 @@ its own path instead. `iter` still gives the `.` and `..` entries.
 So that each call reads one place of the device, and its contract is one cluster's bytes. Call it until it gives an
 empty vector.
 
-### When does writing come?
+### Can it break a volume?
 
-Next. Its contracts will say that a good volume stays good, that the named thing changes as asked and that everything
-else stays as it was, and that no free cluster is lost or used twice.
+The contracts say that a change takes only free clusters and leaves every other cluster in use alone, and every volume
+that the tests wrote passes `fsck.fat`. Two things can still go wrong: a crash or a pulled stick in the middle of a
+change, as with any FAT driver, and a volume that was damaged before, where two files share a cluster. Keep a copy of
+what matters: this is research code.
+
+### Why is the new size not in the directory at once?
+
+`write_all` writes data and the table, and `save` writes the entry, so that many writes cost one change of the directory.
+If you forget `save`, the file keeps its old size, and `fsck.fat` finds clusters that no file holds.
 
 ### What happens on a crash?
 
-FAT has no journal, and nothing here promises what a crash leaves. The device keeps a ghost history of its writes and
-syncs, so that a clause can say it later.
+FAT has no journal, and nothing here promises what a crash leaves. New data and clusters are written before the entry that
+names them, so a crash should at worst lose clusters or leave a file with its old size, but no proof says so.
 
 ### Is it ready for production?
 

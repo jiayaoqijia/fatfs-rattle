@@ -43,6 +43,14 @@ fn active_of(flags: u64) -> u64
     if flags / 128 % 2 == 0 { 0 } else { flags % 16 }
 }
 
+/// How many copies of the table a write goes to.
+#[total]
+fn copied(flags: u64, fats: u64) -> u64
+    ensures { result ≡ cond (eqb (flags / 128 % 2) 0) fats 1 }
+{
+    if flags / 128 % 2 == 0 { fats } else { 1 }
+}
+
 #[total]
 fn fault(f: BootFault) -> Result<Geometry, Error>
     ensures { result ≡ specs.fault f }
@@ -146,6 +154,8 @@ fn check(b: &[u8], size: u64) -> Result<Geometry, Error>
         data_at: first_data * sector,
         clusters,
         total,
+        copies: copied(flags, fats),
+        copy_size: spf * sector,
     })
 }
 
@@ -154,6 +164,7 @@ fn check(b: &[u8], size: u64) -> Result<Geometry, Error>
 pub fn read_geometry<D: Device>(dev: &D) -> Result<Geometry, Error>
     ensures { specs.Got (D-Device.faulty dev.now) result (specs.volume (D-Device.bytes dev.now)) }
     ensures sane { (g : _) → result ≡ Ok g → specs.Sane g (length (D-Device.bytes dev.now)) }
+    ensures small { specs.Bytes (D-Device.bytes dev.now) }
 {
     let size = dev.size();
     if size < 512 {

@@ -43,6 +43,12 @@ done
 # Damaged copies of each image: every one must open or be refused, and every read must end.
 "$vt" damage "$out" 40
 
+# Random changes here and through Linux, and volumes that run full.
+if [ "$left" -eq 0 ] && command -v fsck.fat > /dev/null; then
+    tests/images/changes.sh bazel-bin/tests/write_test/write_test "$out/changes" 1
+    tests/images/full.sh bazel-bin/tests/write_test/write_test "$out/full"
+fi
+
 if [ "$left" -gt 0 ]; then
     echo "all passed; left out: the images of tests/images/make.sh (needs mkfs.fat and sudo)"
 else

@@ -1,0 +1,342 @@
+-- Copyright 2026 The fatfs-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod Writing ⦃this_target : ThisTarget⦄ where
+
+-- The writes: bytes over bytes, numbers as bytes, and one entry of the table in each of its copies.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.fatfs.crate.needs use
+    boot-check-returns-clause-sane-goal, impl-Device-for-MemDevice-size-returns-goal, write-overwrite-loop-i-init-goal, write-overwrite-loop-i-preserved-goal,
+    write-to_le-loop-left-preserved-goal, write-to_le-returns-goal, write-store-loop-c-init-goal,
+    write-store-returns-in-Err-clause-frame-goal, write-store-merge-requires-goal, write-store-write_at-requires-goal,
+    write-store-returns-in-Err-2-clause-frame-goal, write-store-loop-c-preserved-goal, write-store-returns-clause-frame-goal,
+    write-set_entry-invariant_of-fs-goal, write-first_free-raw-requires-goal, write-link_new-set_entry-requires-goal,
+    write-opened-returns-clause-opened-goal, write-two_numbers-returns-goal
+from Rattle.fatfs.crate.proofs.Basics use elem-at
+from Rattle.fatfs.crate.proofs.Bounds use sane-from
+from Rattle.fatfs.specs.Boot use Geometry, Got, Sane, at, kind_ok, le, sector_size_ok, per_cluster_ok, volume
+from Rattle.fatfs.specs.Lemmas.Writes use
+    roomy-fits, copies-outside, entry-length, kind-cases, merge-small, outside-refl, outside-trans, outside-wider, patch-after, patch-before,
+    patch-in, patch-length, patch-outside, sane-stays, slot-in, to_le-length, volume-stays
+from Rattle.fatfs.specs.Table use top
+from Rattle.fatfs.specs.Write use Fits, Outside, Taken, Wrote, entry_data, patch, set_copies, set_events, slot_at, to_le, width
+from Rattle.fatfs.types use Error, Event, Io, Write
+from native.List use ext_get_or, get_elem?, get_elem?-eq-get_or, get_or-eq_default, get_or, get_or-set-ne, get_or-set_same, get_or-take, lengths, set, take-suc
+from native.Nat use mul-le-mul_right
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Bytes over bytes
+
+pub patch-none : (bs d : List ℕ) (off : ℕ) → off ≤ length bs → bs ≡ patch bs off (take 0 d)
+patch-none bs d off h =
+  ext_get_or 0 bs (patch bs off []) (sym (patch-length bs [] off (omega h)))
+    (λ i l. let c : (i < off) ⊎ (off ≤ i) = omega in
+      elim c [ inl a ↦ sym (patch-before bs [] off i h a) | inr a ↦ sym (patch-after bs [] off i h (omega a)) ])
+
+pub patch-more : (bs d : List ℕ) (off i v : ℕ) → off + length d ≤ length bs → i < length d → at d i ≡ v
+  → set (patch bs off (take i d)) (off + i) v ≡ patch bs off (take (i + 1) d)
+patch-more bs d off i v h l e =
+  let a : length (take i d) ≡ i = grind (lengths, l) in
+  let b : length (take (i + 1) d) ≡ i + 1 = grind (lengths, l) in
+  let P : List ℕ = patch bs off (take i d) in
+  let Q : List ℕ = patch bs off (take (i + 1) d) in
+  let lp : length P ≡ length bs = patch-length bs (take i d) off (omega (h, l, a)) in
+  let lq : length Q ≡ length bs = patch-length bs (take (i + 1) d) off (omega (h, l, b)) in
+  ext_get_or 0 (set P (off + i) v) Q (grind (lengths, lp, lq))
+    (λ j _.
+      let c : (j < off) ⊎ (((off ≤ j) × (j < off + i)) ⊎ ((j ≡ off + i) ⊎ (off + i + 1 ≤ j))) = omega in
+      elim c [
+        inl p ↦
+          get_or-set-ne P (off + i) j v 0 (λ q. absurd (omega (p, q))) ∙ patch-before bs (take i d) off j (omega h) p
+            ∙ sym (patch-before bs (take (i + 1) d) off j (omega h) p)
+      | inr r ↦ elim r [
+          inl p ↦
+            let k : ℕ = j - off in
+            let jk : off + k ≡ j = omega p in
+            get_or-set-ne P (off + i) j v 0 (λ q. absurd (omega (p, q)))
+              ∙ sym (ap (at P) jk) ∙ patch-in bs (take i d) off k (omega h) (omega (a, p))
+              ∙ get_or-take i d k 0 (omega p) ∙ sym (get_or-take (i + 1) d k 0 (omega p))
+              ∙ sym (patch-in bs (take (i + 1) d) off k (omega h) (omega (b, p))) ∙ ap (at Q) jk
+        | inr r2 ↦ elim r2 [
+            inl p ↦
+              rw p (get_or-set_same P (off + i) v 0 (omega (lp, h, l)) ∙ sym e
+                ∙ sym (get_or-take (i + 1) d i 0 omega) ∙ sym (patch-in bs (take (i + 1) d) off i (omega h) (omega b)))
+          | inr p ↦
+              get_or-set-ne P (off + i) j v 0 (λ q. absurd (omega (p, q))) ∙ patch-after bs (take i d) off j (omega h) (omega (a, p))
+                ∙ sym (patch-after bs (take (i + 1) d) off j (omega h) (omega (b, p))) ] ] ])
+
+pub write-overwrite-loop-i-init {𝓁} : write-overwrite-loop-i-init-goal {𝓁}
+write-overwrite-loop-i-init known =
+  (omega, refl, patch-none known.args.data.old known.args.d.now known.args.off (omega known.requires))
+
+pub write-overwrite-loop-i-preserved {𝓁} : write-overwrite-loop-i-preserved-goal {𝓁}
+write-overwrite-loop-i-preserved known =
+  let I = known.loop-i.invariant in
+  let i : ℕ = known.loop-i.i in
+  let d : List ℕ = known.args.d.now in
+  let li : i < length d = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let ei : known.i.result ≡ i + 1 = known.i.is in
+  let v : ℕ = known.element-d.value in
+  let ev : at d i ≡ v = elem-at d i v known.element-d.is in
+  let b4 : known.deref_mut.result.old ≡ known.loop-i.data = known.deref_mut.ensures.before in
+  let af : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let e : known.borrow-deref_mut.new ≡ set known.loop-i.data (known.args.off + i) v =
+    sym af ∙ known.end-value ∙ ap (λ x. set x (known.args.off + i) v) b4 in
+  ( omega (li, ei)
+  , ap length e ∙ (grind (lengths, I.1))
+  , e ∙ ap (λ x. set x (known.args.off + i) v) I.2 ∙ patch-more known.args.data.old d known.args.off i v known.requires li ev
+      ∙ ap (λ k. patch known.args.data.old known.args.off (take k d)) (sym ei) )
+
+-- ---- Numbers as bytes
+
+pub to_le-next : (n v : ℕ) → 0 < n → to_le n v ≡ v % 256 ∷ to_le (n - 1) (v / 256)
+unfolding to_le
+to_le-next zero v h = absurd (omega h)
+to_le-next (suc n) v h = let e : n ≡ suc n - 1 = omega in ap (λ k. v % 256 ∷ to_le k (v / 256)) e
+
+pub to_le-none : (v : ℕ) → to_le 0 v ≡ []
+unfolding to_le
+to_le-none v = refl
+
+pub write-to_le-loop-left-preserved {𝓁} : write-to_le-loop-left-preserved-goal {𝓁}
+write-to_le-loop-left-preserved known =
+  let out : List ℕ = known.loop-left.out in
+  let r : ℕ = known.loop-left.rest in
+  let l : ℕ = known.loop-left.left in
+  rw (known.push.ensures.value, known.rest.is, known.left.is)
+    (append_assoc out (r % 256 ∷ []) (to_le (l - 1) (r / 256))
+      ∙ sym (ap (λ x. out ++ x) (to_le-next l r known.loop-left-test.is)) ∙ known.loop-left.invariant)
+
+pub write-to_le-returns {𝓁} : write-to_le-returns-goal {𝓁}
+write-to_le-returns known =
+  let out : List ℕ = known.loop-left.out in
+  let z : known.loop-left.left ≡ 0 = omega known.loop-left-test.is in
+  sym (ap (λ k. out ++ to_le k known.loop-left.rest) z ∙ ap (λ x. out ++ x) (to_le-none known.loop-left.rest) ∙ append-nil out)
+    ∙ known.loop-left.invariant
+
+-- ---- One entry in each copy
+
+pub copies-none : (bs : List ℕ) (g : Geometry) (n v : ℕ) → set_copies bs g n v 0 ≡ bs
+unfolding set_copies
+copies-none bs g n v = refl
+
+pub events-none : (bs : List ℕ) (g : Geometry) (n v : ℕ) → set_events bs g n v 0 ≡ []
+unfolding set_events
+events-none bs g n v = refl
+
+pub copies-more : (bs : List ℕ) (g : Geometry) (n v c : ℕ)
+  → set_copies bs g n v (c + 1)
+    ≡ patch (set_copies bs g n v c) (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c))
+copies-more bs g n v c = let e : c + 1 ≡ suc c = omega in ap (λ k. set_copies bs g n v k) e ∙ one
+  where
+    one : set_copies bs g n v (suc c)
+      ≡ patch (set_copies bs g n v c) (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c))
+    one = unfold set_copies in refl
+
+pub events-more : (bs : List ℕ) (g : Geometry) (n v c : ℕ)
+  → set_events bs g n v (c + 1)
+    ≡ set_events bs g n v c ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
+events-more bs g n v c = let e : c + 1 ≡ suc c = omega in ap (λ k. set_events bs g n v k) e ∙ one
+  where
+    one : set_events bs g n v (suc c)
+      ≡ set_events bs g n v c ++ (Write (slot_at g n c) (entry_data (set_copies bs g n v c) g n v (slot_at g n c)) ∷ [])
+    one = unfold set_events in refl
+
+-- What the first copies leave, seen from the whole table.
+pub within : (bs : List ℕ) (g : Geometry) (n v c : ℕ) → Sane g (length bs) → Fits g n → c ≤ g.copies
+  → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs (set_copies bs g n v c)
+within bs g n v c s f h =
+  let m : c * g.copy_size ≤ g.copies * g.copy_size = mul-le-mul_right g.copy_size h in
+  outside-wider g.fat_at (g.fat_at + c * g.copy_size) g.fat_at (g.fat_at + g.copies * g.copy_size) bs (set_copies bs g n v c)
+    omega (omega m) (copies-outside bs g n v c s f h)
+
+-- A write to one copy, seen from the whole table.
+pub within-one : (x y : List ℕ) (g : Geometry) (size n c o l : ℕ) → Sane g size → Fits g n → c < g.copies
+  → o ≡ slot_at g n c → l ≡ width g → Outside o (o + l) x y → Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x y
+within-one x y g size n c o l s f h e k p =
+  let i = slot-in g size n c s f h in
+  outside-wider o (o + l) g.fat_at (g.fat_at + g.copies * g.copy_size) x y (omega (e, i.0)) (omega (e, k, i.1, i.2)) p
+
+pub write-store-loop-c-init {𝓁} : write-store-loop-c-init-goal {𝓁}
+write-store-loop-c-init generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let l : List Event = generics.D-Device.log known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  ( omega, refl, sym (copies-none bs g known.args.n known.args.v)
+  , sym (ap (λ x. l ++ x) (events-none bs g known.args.n known.args.v) ∙ append-nil l) )
+
+pub write-store-returns-in-Err-clause-frame {𝓁} : write-store-returns-in-Err-clause-frame-goal {𝓁}
+write-store-returns-in-Err-clause-frame generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  let I = known.loop-c.invariant in
+  let e : generics.D-Device.bytes known.args.dev.new ≡ set_copies bs g known.args.n known.args.v known.loop-c.c =
+    ap generics.D-Device.bytes known.end-dev ∙ I.2 in
+  subst (λ x. Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs x) (sym e)
+    (within bs g known.args.n known.args.v known.loop-c.c known.requires.unnamed-1 known.requires.fits.1 I.0)
+
+pub write-store-returns-clause-frame {𝓁} : write-store-returns-clause-frame-goal {𝓁}
+write-store-returns-clause-frame generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  let I = known.loop-c.invariant in
+  let e : generics.D-Device.bytes known.args.dev.new ≡ set_copies bs g known.args.n known.args.v known.loop-c.c =
+    ap generics.D-Device.bytes known.end-dev ∙ I.2 in
+  subst (λ x. Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs x) (sym e)
+    (within bs g known.args.n known.args.v known.loop-c.c known.requires.unnamed-1 known.requires.fits.1 I.0)
+
+pub write-store-write_at-requires {𝓁} : write-store-write_at-requires-goal {𝓁}
+write-store-write_at-requires generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  let n : ℕ = known.args.n in
+  let c : ℕ = known.loop-c.c in
+  let I = known.loop-c.invariant in
+  let gc : g.copies ≡ known.fields_of-g.copies = ap (λ x. x.copies) known.fields_of-g.is in
+  let lc : c < g.copies = omega (known.loop-c-test.is, gc) in
+  let i = slot-in g (length bs) n c known.requires.unnamed-1 known.requires.fits.1 lc in
+  let lb : length (generics.D-Device.bytes known.loop-c.dev) ≡ length bs =
+    ap length I.2 ∙ (copies-outside bs g n known.args.v c known.requires.unnamed-1 known.requires.fits.1 I.0).0 in
+  let ld : length known.deref.result.now ≡ width g =
+    ap length (known.deref.ensures.value ∙ known.to_le-b.ensures.value) ∙ to_le-length known.width-w.result known.merge.result
+      ∙ known.width-w.ensures.value in
+  let o : known.o.result ≡ slot_at g n c = rw (known.o.is, known.place-p.ensures.value, known.fields_of-g.is) refl in
+  omega (i, lb, ld, o)
+
+pub write-store-returns-in-Err-2-clause-frame {𝓁} : write-store-returns-in-Err-2-clause-frame-goal {𝓁}
+write-store-returns-in-Err-2-clause-frame generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  let n : ℕ = known.args.n in
+  let v : ℕ = known.args.v in
+  let c : ℕ = known.loop-c.c in
+  let I = known.loop-c.invariant in
+  let gc : g.copies ≡ known.fields_of-g.copies = ap (λ x. x.copies) known.fields_of-g.is in
+  let lc : c < g.copies = omega (known.loop-c-test.is, gc) in
+  let ld : length known.deref.result.now ≡ width g =
+    ap length (known.deref.ensures.value ∙ known.to_le-b.ensures.value) ∙ to_le-length known.width-w.result known.merge.result
+      ∙ known.width-w.ensures.value in
+  let o : known.o.result ≡ slot_at g n c = rw (known.o.is, known.place-p.ensures.value, known.fields_of-g.is) refl in
+  let x : List ℕ = generics.D-Device.bytes known.loop-c.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-write_at.new in
+  let W = subst (λ r. Wrote x (generics.D-Device.log known.loop-c.dev) (generics.D-Device.faulty known.loop-c.dev) known.o.result
+      known.deref.result.now r y (generics.D-Device.log known.borrow-write_at.new)) known.in-Err-write_at.is
+      known.write_at.ensures.value.1 in
+  let a : Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs x =
+    subst (λ z. Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs z) (sym I.2)
+      (within bs g n v c known.requires.unnamed-1 known.requires.fits.1 I.0) in
+  let b : Outside g.fat_at (g.fat_at + g.copies * g.copy_size) x y =
+    within-one x y g (length bs) n c known.o.result (length known.deref.result.now) known.requires.unnamed-1 known.requires.fits.1
+      lc o ld W.2 in
+  subst (λ z. Outside g.fat_at (g.fat_at + g.copies * g.copy_size) bs z) (sym (ap generics.D-Device.bytes known.end-dev))
+    (outside-trans g.fat_at (g.fat_at + g.copies * g.copy_size) bs x y a b)
+
+pub write-store-loop-c-preserved {𝓁} : write-store-loop-c-preserved-goal {𝓁}
+write-store-loop-c-preserved generics known =
+  let bs : List ℕ = generics.D-Device.bytes known.args.dev.old in
+  let g : Geometry = known.args.g.now in
+  let n : ℕ = known.args.n in
+  let v : ℕ = known.args.v in
+  let c : ℕ = known.loop-c.c in
+  let I = known.loop-c.invariant in
+  let gc : g.copies ≡ known.fields_of-g.copies = ap (λ x. x.copies) known.fields_of-g.is in
+  let lc : c < g.copies = omega (known.loop-c-test.is, gc) in
+  let o : known.o.result ≡ slot_at g n c = rw (known.o.is, known.place-p.ensures.value, known.fields_of-g.is) refl in
+  let x : List ℕ = generics.D-Device.bytes known.loop-c.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-write_at.new in
+  let l : List Event = generics.D-Device.log known.args.dev.old in
+  let W = subst (λ r. Wrote x (generics.D-Device.log known.loop-c.dev) (generics.D-Device.faulty known.loop-c.dev) known.o.result
+      known.deref.result.now r y (generics.D-Device.log known.borrow-write_at.new)) known.in-Ok-write_at.is
+      known.write_at.ensures.value.1 in
+  let R = subst (λ r. Got (generics.D-Device.faulty known.loop-c.dev) r (Ok (le x known.o.result known.width-w.result)))
+    known.in-Ok.is known.read_le.ensures.value in
+  let old : known.in-Ok.field-0 ≡ le x (slot_at g n c) (width g) =
+    elim R [ inl q ↦ rw (sym o, sym known.width-w.ensures.value) (cc q) | inr q ↦ absurd (cc q.1) ] in
+  let S : List ℕ = set_copies bs g n v c in
+  let d : known.deref.result.now ≡ entry_data S g n v (slot_at g n c) =
+    known.deref.ensures.value ∙ known.to_le-b.ensures.value
+      ∙ rw (known.width-w.ensures.value, known.merge.ensures.value, old, I.2) refl in
+  let ec : known.c.result ≡ c + 1 = known.c.is in
+  let yb : y ≡ set_copies bs g n v known.c.result =
+    W.0 ∙ rw (I.2, o, d) refl ∙ sym (copies-more bs g n v c) ∙ ap (λ k. set_copies bs g n v k) (sym ec) in
+  let yl : generics.D-Device.log known.borrow-write_at.new ≡ l ++ set_events bs g n v known.c.result =
+    W.1 ∙ rw (I.3, o, d) (append_assoc l (set_events bs g n v c) (Write (slot_at g n c) (entry_data S g n v (slot_at g n c)) ∷ []))
+      ∙ ap (λ k. l ++ k) (sym (events-more bs g n v c) ∙ ap (λ k. set_events bs g n v k) (sym ec)) in
+  (omega (lc, ec), known.write_at.ensures.value.0 ∙ I.1, yb, yl)
+
+pub write-set_entry-invariant_of-fs {𝓁} : write-set_entry-invariant_of-fs-goal {𝓁}
+write-set_entry-invariant_of-fs generics known =
+  let g : Geometry = known.fields_of-fs.g in
+  let x : List ℕ = generics.D-Device.bytes known.fields_of-fs.dev in
+  let y : List ℕ = generics.D-Device.bytes known.borrow-store.new in
+  let G = known.invariant_of-fs.good in
+  let p = known.store-r.ensures.frame in
+  record { good =
+    ( volume-stays x y g g.fat_at (g.fat_at + g.copies * g.copy_size) G.0 G.1.17 omega p
+    , sane-stays x y g g.fat_at (g.fat_at + g.copies * g.copy_size) G.1 p
+    , known.size.ensures.small ) }
+
+-- ---- The device in memory, and the boot sector
+
+pub impl-Device-for-MemDevice-size-returns {𝓁} : impl-Device-for-MemDevice-size-returns-goal {𝓁}
+impl-Device-for-MemDevice-size-returns known =
+  let d : List ℕ = known.args.self.now.data in
+  record {
+    value = known.len.ensures.value;
+    small = λ i.
+      let c : (i < length d) ⊎ (length d ≤ i) = omega in
+      elim c [
+        inl l ↦ known.ranges.self-data-facts.1 i (at d i) (get_elem?-eq-get_or d 0 l)
+      | inr l ↦ rw (get_or-eq_default d 0 l) omega ] }
+
+pub boot-check-returns-clause-sane {𝓁} : boot-check-returns-clause-sane-goal {𝓁}
+boot-check-returns-clause-sane known g e =
+  let f : ℕ = known.pick-flags.result in
+  let S = sane-from known.is32.result (eqb (f / 128 % 2) 0) known.le_at-sector.result known.per_cluster.result
+    known.le_at-reserved.result known.fats.result known.le_at-root_entries.result known.pick-spf.result (f % 16)
+    known.pick-root_cluster.result known.pick-total.result known.args.size known.root_sectors.result known.first_data.result
+    known.clusters.result known.kind_by-kind.result known.active_of-active.result known.copied.result
+    known.root_sectors.is known.first_data.is known.clusters.is known.kind_by-kind.ensures.value
+    known.active_of-active.ensures.value known.copied.ensures.value
+    (grind (known.after-if-sector-eq512-3.branch)) (grind (known.after-if-per_cluster-eq1-3.branch))
+    (omega known.le_at-reserved.ensures.small) (omega (known.fats.is, known.ranges-b-2.value))
+    (omega known.le_at-root_entries.ensures.small)
+    (grind (known.pick-spf.ensures.value, known.le_at.ensures.small, known.le_at-spf16.ensures.small))
+    (omega known.if-reserved-eq0.is) known.if-fats-active.is
+    (grind (known.pick-root_cluster.ensures.value, known.le_at-4.ensures.small))
+    (grind (known.pick-total.ensures.value, known.le_at-total32.ensures.small, known.le_at-total16.ensures.small))
+    known.if-total-first_data.is known.if-size-total.is
+    (λ q. grind (known.not-then-is32-6.branch, q)) (λ q. grind (known.not-then-not-is32-2.branch, q)) in
+  subst (λ y. Sane y known.args.size) (cc e) S
+
+-- ---- Free clusters
+
+pub write-opened-returns-clause-opened {𝓁} : write-opened-returns-clause-opened-goal {𝓁}
+write-opened-returns-clause-opened generics known = rw known.fields_of-fs.is known.invariant_of-fs.good
+
+pub write-first_free-raw-requires {𝓁} : write-first_free-raw-requires-goal {𝓁}
+write-first_free-raw-requires generics known =
+  omega (known.opened.ensures.opened.1.12, known.loop-c-test.is, known.requires)
+
+pub write-link_new-set_entry-requires {𝓁} : write-link_new-set_entry-requires-goal {𝓁}
+write-link_new-set_entry-requires generics known =
+  let g : Geometry = known.args.fs.old.1 in
+  let S = known.opened.ensures.opened.1 in
+  let n : ℕ = length (generics.D-Device.bytes known.args.fs.old.0) in
+  let T = subst (λ r. Taken (generics.D-Device.bytes known.args.fs.old.0) g (generics.D-Device.faulty known.args.fs.old.0) r
+      (generics.D-Device.bytes known.borrow-take_free.new.0)) known.in-Ok.is known.take_free.ensures.value.2 in
+  let a = roomy-fits g n known.args.last S known.requires.0 known.requires.1 in
+  let b = roomy-fits g n known.in-Ok.field-0 S known.requires.0 T.0 in
+  rw known.take_free.ensures.value.0 (a.0, a.1, b.2)
+
+pub write-two_numbers-returns {𝓁} : write-two_numbers-returns-goal {𝓁}
+write-two_numbers-returns known =
+  let a : length known.to_le-out.result ≡ 4 = ap length known.to_le-out.ensures.value ∙ to_le-length 4 known.args.a in
+  let b : length known.to_le-c.result ≡ 4 = ap length known.to_le-c.ensures.value ∙ to_le-length 4 known.args.b in
+  ap length known.append.ensures.elements ∙ grind (lengths, a, b)

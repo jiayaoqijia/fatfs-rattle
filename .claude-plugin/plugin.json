@@ -1,7 +1,7 @@
 {
   "name": "fatfs-rattle",
-  "version": "0.1.0",
-  "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read with proofs, for Rattle.",
+  "version": "0.2.0",
+  "description": "Use fatfs-rattle, FAT12, FAT16 and FAT32 volumes with long names read and written with proofs, for Rattle.",
   "author": {
     "name": "jiayaoqijia",
     "url": "https://github.com/jiayaoqijia"

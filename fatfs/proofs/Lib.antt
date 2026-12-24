@@ -7,11 +7,16 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Basics
 pub mod Bounds
 pub mod Chains
+pub mod Editing
+pub mod Changing
 pub mod Files
 pub mod Names
+pub mod Operating
 pub mod Paths
 pub mod Reads
+pub mod Storing
 pub mod Walks
+pub mod Writing
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.fatfs.crate.proofs.Basics use at-drop, bytes_of-nil, bytes_of-snoc, cond-same, elem-at, lower-nil, first5-get, first5-length, lower-snoc, oem-get, oem-length

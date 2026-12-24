@@ -9,13 +9,25 @@ from Rattle.fatfs.crate.given use boot-le_at-given, impl-Device-for-MemDevice-re
     dir-put_part-given, dir-oem_first5-given, dir-checksum-given, dir-zeros-given, dir-put_units-given,
     dir-unpadded-given, dir-utf16-given, dir-copy_bytes-given, dir-entries-given,
     read-zero_bytes-given, read-append-given, read-read_clusters-given,
-    dir-utf8-given, dir-same_upper-given, dir-find-given, read-parts-given, read-walk-given, file-locate-given, table-free_clusters-given
+    dir-utf8-given, dir-same_upper-given, dir-find-given, read-parts-given, read-walk-given, file-locate-given, table-free_clusters-given,
+    write-copy-given, write-overwrite-given, write-to_le-given, write-store-given, write-first_free-given, write-copy_first-given,
+    change-part-given, change-chain_put-given, change-zeros-given, change-free_list-given,
+    edit-same_u8-given, edit-same_u32-given, edit-same_run-given, edit-index_of_slot-given,
+    edit-push_many-given, edit-units_of-given, edit-last_dot-given, edit-short_part-given, edit-eleven-given, edit-mixed-given,
+    edit-taken-given, edit-short_for-given, edit-push_units-given, edit-push_short-given, edit-slots-given, edit-room_for-given,
+    edit-grown-given, edit-plan_drop-given, ops-grow_by-given,
+    dir-find_at-given, dir-only_dots-given,
+    edit-dot_entry-given, ops-parent_of-given, ops-lies_in-given, ops-dotdot_slot-given,
+    file-write_all-given
 from native.List use get_or, replicate
 from Rattle.fatfs.specs.Boot use le
 from Rattle.fatfs.specs.Table use bytes_of, chain, chain_to_end, prepend
-from Rattle.fatfs.specs.Table use free_count, in_volume
+from Rattle.fatfs.specs.Table use free_count, in_volume, raw
 from Rattle.fatfs.specs.Read use along, find, parts, parts_from, same_bytes, utf8, walk
 from Rattle.fatfs.specs.Tree use upper
+from Rattle.fatfs.specs.Edit use all_dots, Elsewhere, Extended, TableKept
+from Rattle.fatfs.specs.Read use dir_at
+from Rattle.fatfs.specs.Write use SparedAll, Usable, WrittenAll, Freed, OnlyIn, Opened, Outside, patch, set_copies, set_events, to_le
 from Rattle.fatfs.specs.Entries use entries, first5, keep_upto, lower, oem, scan, sum_from, units, utf16, utf16_from
 
 abbrev pub boot-le_at {𝓁} : boot-le_at-given {𝓁, _}
@@ -189,4 +201,246 @@ table-free_clusters g = record {
   loop-i = λ now. (now.i ≤ now.fs.now.1.clusters) × (now.n ≤ now.i)
     × (now.n ≡ free_count (g.D-Device.bytes now.fs.now.0) now.fs.now.1 now.i);
   loop-i-measure = λ now. now.fs.1.clusters - now.i;
+}
+
+abbrev pub write-copy {𝓁} : write-copy-given {𝓁, _}
+write-copy = record {
+  loop-i = λ now. (now.i ≤ length now.d.now) × (now.out ≡ take now.i now.d.now);
+  loop-i-measure = λ now. length now.d - now.i;
+}
+
+abbrev pub write-overwrite {𝓁} : write-overwrite-given {𝓁, _}
+write-overwrite = record {
+  loop-i = λ now. (now.i ≤ length now.d.now) × (length now.data.old ≡ length now.args.data.old)
+    × (now.data.old ≡ patch now.args.data.old now.off (take now.i now.d.now));
+  loop-i-measure = λ now. length now.d - now.i;
+}
+
+abbrev pub write-to_le {𝓁} : write-to_le-given {𝓁, _}
+write-to_le = record {
+  loop-left = λ now. now.out ++ to_le now.left now.rest ≡ to_le now.n now.v;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub write-store {𝓁} : (g : _) → write-store-given {𝓁, _} g
+write-store g = record {
+  loop-c = λ now. (now.c ≤ now.g.now.copies)
+    × (g.D-Device.faulty now.dev.old ≡ g.D-Device.faulty now.args.dev.old)
+    × (g.D-Device.bytes now.dev.old ≡ set_copies (g.D-Device.bytes now.args.dev.old) now.g.now now.n now.v now.c)
+    × (g.D-Device.log now.dev.old ≡ g.D-Device.log now.args.dev.old
+         ++ set_events (g.D-Device.bytes now.args.dev.old) now.g.now now.n now.v now.c);
+  loop-c-measure = λ now. now.g.copies - now.c;
+}
+
+abbrev pub write-first_free {𝓁} : (g : _) → write-first_free-given {𝓁, _} g
+write-first_free g = record {
+  loop-c = λ now. (now.a ≤ now.c) × ((now.c ≤ now.b) ⊎ (now.c ≡ now.a))
+    × ((m : ℕ) → now.a ≤ m → m < now.c → raw (g.D-Device.bytes now.fs.now.0) now.fs.now.1 m ≢ 0);
+  loop-c-measure = λ now. now.b - now.c;
+}
+
+abbrev pub write-copy_first {𝓁} : write-copy_first-given {𝓁, _}
+write-copy_first = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.out ≡ take now.i now.d.now);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub change-part {𝓁} : change-part-given {𝓁, _}
+change-part = record {
+  loop-j = λ now. (now.j ≤ now.n) × (now.out ≡ take now.j (drop now.i now.d.now));
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub change-chain_put {𝓁} : (g : _) → change-chain_put-given {𝓁, _} g
+change-chain_put g = record {
+  loop-i = λ now. (now.i ≤ length now.s.now) × (now.fs.old.1 ≡ now.args.fs.old.1)
+    × (g.D-Device.faulty now.fs.old.0 ≡ g.D-Device.faulty now.args.fs.old.0)
+    × OnlyIn (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.cs.now
+    × (bytes_of (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.cs.now
+       ≡ patch (bytes_of (g.D-Device.bytes now.args.fs.old.0) now.args.fs.old.1 now.cs.now) now.off (take now.i now.s.now));
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub change-zeros {𝓁} : change-zeros-given {𝓁, _}
+change-zeros = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.out ≡ replicate now.i 0);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub change-free_list {𝓁} : (g : _) → change-free_list-given {𝓁, _} g
+change-free_list g = record {
+  loop-i = λ now. (now.args.from ≤ now.i) × (now.i ≤ length now.cs.now) × (now.fs.old.1 ≡ now.args.fs.old.1)
+    × (g.D-Device.faulty now.fs.old.0 ≡ g.D-Device.faulty now.args.fs.old.0)
+    × Freed (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1
+        (take (now.i - now.args.from) (drop now.args.from now.cs.now))
+    × Outside now.args.fs.old.1.fat_at (now.args.fs.old.1.fat_at + now.args.fs.old.1.copies * now.args.fs.old.1.copy_size)
+        (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0);
+  loop-i-measure = λ now. length now.cs - now.i;
+}
+
+abbrev pub edit-same_u8 {𝓁} : edit-same_u8-given {𝓁, _}
+edit-same_u8 = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now) × (take now.i now.a.now ≡ take now.i now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub edit-same_u32 {𝓁} : edit-same_u32-given {𝓁, _}
+edit-same_u32 = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now) × (take now.i now.a.now ≡ take now.i now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub edit-same_run {𝓁} : edit-same_run-given {𝓁, _}
+edit-same_run = record {
+  loop-k = λ now. (now.k ≤ now.n) × (take now.k (drop now.i now.a.now) ≡ take now.k (drop now.j now.b.now));
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub edit-index_of_slot {𝓁} : edit-index_of_slot-given {𝓁, _}
+edit-index_of_slot = record {
+  loop-k = λ now. now.k ≤ length now.es.now;
+  loop-k-measure = λ now. length now.es - now.k;
+}
+
+abbrev pub edit-push_many {𝓁} : edit-push_many-given {𝓁, _}
+edit-push_many = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.out.old ≡ length now.args.out.old + now.i)
+    × (now.out.old ≡ now.args.out.old ++ replicate now.i now.c);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub edit-units_of {𝓁} : edit-units_of-given {𝓁, _}
+edit-units_of = record {
+  loop-i = λ now. (now.i ≤ length now.name.now) × (length now.out ≤ 255);
+  loop-i-measure = λ now. length now.name - now.i;
+  loop-j = λ now. (now.i + now.n ≤ length now.name.now) × (now.v < 4194304) × (length now.out ≤ 255) × (1 ≤ now.j) × (1 ≤ now.n) × (now.n ≤ 4);
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub edit-last_dot {𝓁} : edit-last_dot-given {𝓁, _}
+edit-last_dot = record {
+  loop-i = λ now. now.i ≤ length now.name.now;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub edit-short_part {𝓁} : edit-short_part-given {𝓁, _}
+edit-short_part = record {
+  loop-i = λ now. length now.out ≤ now.most;
+  loop-i-measure = λ now. now.to - now.i;
+}
+
+abbrev pub edit-eleven {𝓁} : edit-eleven-given {𝓁, _}
+edit-eleven = record {
+  loop-i = λ now. (now.i ≤ 8) × (length now.out ≤ now.i);
+  loop-i-measure = λ now. 8 - now.i;
+  loop-j = λ now. length now.out ≤ 8;
+  loop-j-measure = λ now. length now.tail - now.j;
+  loop-f = λ now. (now.f ≤ 8) × (length now.out ≤ 8) × (now.f ≤ length now.out);
+  loop-f-measure = λ now. 8 - now.f;
+  loop-k = λ now. (now.k ≤ 3) × (length now.out ≡ 8 + now.k);
+  loop-k-measure = λ now. 3 - now.k;
+}
+
+abbrev pub edit-mixed {𝓁} : edit-mixed-given {𝓁, _}
+edit-mixed = record {
+  loop-i = λ now. now.h < 65536;
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub edit-taken {𝓁} : edit-taken-given {𝓁, _}
+edit-taken = record {
+  loop-i = λ now. now.i ≤ length now.es.now;
+  loop-i-measure = λ now. length now.es - now.i;
+}
+
+abbrev pub edit-short_for {𝓁} : edit-short_for-given {𝓁, _}
+edit-short_for = record {
+  loop-t = λ now. now.t ≤ 1000;
+  loop-t-measure = λ now. 1000 - now.t;
+}
+
+abbrev pub edit-push_units {𝓁} : edit-push_units-given {𝓁, _}
+edit-push_units = record {
+  loop-k = λ now. (now.k ≤ now.n) × (length now.out.old ≡ length now.args.out.old + 2 * now.k);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub edit-push_short {𝓁} : edit-push_short-given {𝓁, _}
+edit-push_short = record {
+  loop-i = λ now. (now.i ≤ 11) × (length now.out.old ≡ length now.args.out.old + now.i);
+  loop-i-measure = λ now. 11 - now.i;
+}
+
+abbrev pub edit-slots {𝓁} : edit-slots-given {𝓁, _}
+edit-slots = record {
+  loop-left = λ now. (now.left ≤ now.parts) × (now.parts ≤ 20) × (length now.out ≡ 32 * (now.parts - now.left));
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub edit-room_for {𝓁} : edit-room_for-given {𝓁, _}
+edit-room_for = record {
+  loop-i = λ now. (now.start ≤ now.i) × (32 * now.i ≤ length now.b.now);
+  loop-i-measure = λ now. length now.b + 32 - 32 * now.i;
+}
+
+abbrev pub edit-grown {𝓁} : edit-grown-given {𝓁, _}
+edit-grown = record {
+  loop-out = λ now. (now.out ≡ now.b.now ++ replicate (now.n * now.cl) 0) × ((now.n ≡ 0) ⊎ (length now.b.now < now.need));
+  loop-out-measure = λ now. now.need - length now.out;
+}
+
+abbrev pub edit-plan_drop {𝓁} : edit-plan_drop-given {𝓁, _}
+edit-plan_drop = record {
+  loop-j = λ now. (now.j ≤ now.n) × (length now.s ≡ 32 * now.n);
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub ops-grow_by {𝓁} : (g : _) → ops-grow_by-given {𝓁, _} g
+ops-grow_by g = record {
+  loop-j = λ now. (now.j ≤ now.n) × (now.fs.old.1 ≡ now.args.fs.old.1)
+    × (g.D-Device.faulty now.fs.old.0 ≡ g.D-Device.faulty now.args.fs.old.0)
+    × ((b : List ℕ) → dir_at (g.D-Device.bytes now.args.fs.old.0) now.args.fs.old.1 now.d ≡ Ok b
+        → dir_at (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.d ≡ Ok (b ++ replicate (now.j * now.args.fs.old.1.cluster) 0))
+    × Elsewhere (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.d
+    × (TableKept (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.d
+       × Extended (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.d);
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub dir-find_at {𝓁} : dir-find_at-given {𝓁, _}
+dir-find_at = record {
+  loop-i = λ now. (now.i ≤ length now.es.now) × (find now.es.now now.part.now ≡ find (drop now.i now.es.now) now.part.now);
+  loop-i-measure = λ now. length now.es - now.i;
+}
+
+abbrev pub dir-only_dots {𝓁} : dir-only_dots-given {𝓁, _}
+dir-only_dots = record {
+  loop-i = λ now. (now.i ≤ length now.es.now) × (all_dots now.es.now ≡ all_dots (drop now.i now.es.now));
+  loop-i-measure = λ now. length now.es - now.i;
+}
+
+abbrev pub edit-dot_entry {𝓁} : edit-dot_entry-given {𝓁, _}
+edit-dot_entry = record {
+  loop-i = λ now. (now.i ≤ 11) × (length now.raw ≡ now.i);
+  loop-i-measure = λ now. 11 - now.i;
+}
+
+abbrev pub ops-parent_of {𝓁} : ops-parent_of-given {𝓁, _}
+ops-parent_of = record { loop-i = λ now. now.i ≤ length now.es.now; loop-i-measure = λ now. length now.es - now.i; }
+
+abbrev pub ops-lies_in {𝓁} : (g : _) → ops-lies_in-given {𝓁, _} g
+ops-lies_in g = record { loop-fuel = λ now. now.fuel ≡ now.fuel; loop-fuel-measure = λ now. now.fuel; }
+
+abbrev pub ops-dotdot_slot {𝓁} : ops-dotdot_slot-given {𝓁, _}
+ops-dotdot_slot = record { loop-i = λ now. now.i ≤ length now.es.now; loop-i-measure = λ now. length now.es - now.i; }
+
+abbrev pub file-write_all {𝓁} : (g : _) → file-write_all-given {𝓁, _} g
+file-write_all g = record {
+  loop-i = λ now. (now.i ≤ length now.data.now) × (now.fs.old.1 ≡ now.args.fs.old.1)
+    × (g.D-Device.faulty now.fs.old.0 ≡ g.D-Device.faulty now.args.fs.old.0)
+    × Usable (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.f.old
+    × WrittenAll (g.D-Device.bytes now.args.fs.old.0) now.args.fs.old.1 now.args.f.old (take now.i now.data.now)
+        (g.D-Device.bytes now.fs.old.0) now.f.old
+    × SparedAll (g.D-Device.bytes now.args.fs.old.0) (g.D-Device.bytes now.fs.old.0) now.args.fs.old.1 now.args.f.old;
+  loop-i-measure = λ now. length now.data - now.i;
 }

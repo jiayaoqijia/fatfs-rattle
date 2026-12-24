@@ -34,11 +34,31 @@ its numbers are within the limits of `Sane`, and its regions lie in order within
 `read` keeps the invariant that this is the chain's cluster at that index. Only a seek backwards starts from the
 first cluster again.
 
-**Nothing panics, nothing reads outside the device, and everything ends**, on any bytes. The library is compiled with
+**Nothing panics, nothing reads or writes outside the device, and everything ends**, on any bytes. The library is compiled with
 `#![total]`. A chain that runs in a ring gives `Error::Loop` in a directory, and a file stops at its size.
 
+**Each change of a file does what it says, to that file only.** The contracts are over the device's bytes before and
+after, in terms of [`Write.antt`](fatfs/specs/Write.antt) and [`Edit.antt`](fatfs/specs/Edit.antt). An error is always
+allowed; the clauses below are about `Ok`, except where they say otherwise.
+
+| Function | Promises |
+|:--|:--|
+| `write_all` | `WrittenAll`: a file whose chain ends and is long enough for its size keeps its clusters and gains only clusters that were free; its bytes are the old ones with the data over them or after them; every other cluster keeps its entry in the table and its data. `SparedAll`, also after an error: the data of all other clusters in use |
+| `save` | `ResizedIn`: the entry in the directory has the file's first cluster and size, and all other entries are as before |
+| `truncate` | `Cut`: the entry first, then the end of the chain, then the clusters after it are free |
+| `create_file`, `create_dir` | `Created`, `CreatedDir`: the directory's entries are the old ones and one more, of that name; a new directory has a cluster that was free, with `.` and `..` in it |
+| `remove` | `Removed`: a file, or a directory with nothing but `.` and `..`; its entry is gone and its clusters are free |
+| `rename` | `Renamed`: one more entry in the one directory, one less in the other, and `..` of a moved directory |
+| `flush` | `HintsOnly`: nothing from the table on changes |
+
+`Created`, `Removed`, `Renamed`, `CreatedDir` and `Cut` name the steps of the change. The theorems of
+[`Steps.antt`](fatfs/specs/Lemmas/Steps.antt) put the steps together: `write-then-read`, `removed-whole`, and for each change
+what all other clusters in use keep. They ask that the file and its directory share no cluster, which holds on a good
+volume. The contracts don't check it, so on a damaged volume where two files share a cluster, a change of one can
+change the other.
+
 **Every program that Bazel builds here has no undefined behaviour, whatever its input.** Those are the ones in
-`example`, `tests/vector_test` and `bench`. None reads or writes out of bounds, or uses freed or uninitialised memory.
+`example`, `tests/vector_test`, `tests/write_test` and `bench`. None reads or writes out of bounds, or uses freed or uninitialised memory.
 
 - The proof covers a program with every crate below it, and with Rattle's standard library.
 - It reaches down to the x86-64 executable.
@@ -53,20 +73,24 @@ A program of yours that uses the library needs its own build, and gets its own p
 |:--|:--|
 | Does the definition read a volume as Linux does? | It follows the layout of the format, and in every test it lists the same tree, names and bytes as Linux |
 | Does a walk with `iter` and `open_dir` over the whole volume give exactly `tree`? | Each step is proved; the whole walk is tested against Linux |
-| Is a volume good, as `Good` says? | Nothing: `Good` is for writing, which is not here yet. Reading needs no good volume |
+| Does a good volume, as `Good` says, stay good? | Each change says what it does to the table and to each directory's entries, but no theorem says it of `Good` as a whole. `fsck.fat` found nothing in any volume that the tests wrote |
+| Does every other path keep its place in `tree`? | The clusters of all others keep their entries and data, which is what `tree` is made from. The step to the whole tree is tested |
+| Is a change made whenever it could be? | An error is allowed. In 72 random scripts, the same changes were refused here and by Linux |
+| Is a short name what Linux would choose? | No. It is only checked that no other entry has it |
 | Is it fast? | [Benchmarks](README.md#benchmarks) and timings of n, 2n and 4n; nothing is proved |
 | Can a program run out of memory or stack? | Nothing. Either one ends the program, and the theorem allows that |
 
 ## A crash
 
 FAT has no journal, so a volume that loses power in the middle of a write can be left with a chain that no entry names,
-or an entry whose size its chain doesn't match. The `Device` trait keeps a ghost history of its writes and syncs, so
-that a clause about crashes can be stated later; no writing function is here yet, and so no such clause.
+or an entry whose size its chain doesn't match. No clause here says what a crash leaves. The code writes data and new
+clusters before the entry that names them, and drops an entry before it frees its clusters, but that order isn't in the
+contracts. The `Device` trait keeps a ghost history of its writes and syncs, so that such a clause can be stated later.
 
 ## What the proofs rest on
 
-- **The definitions of the format and the tree**, in `Boot.antt`, `Table.antt`, `Entries.antt`, `Read.antt` and
-  `Tree.antt` of [`fatfs/specs`](fatfs/specs).
+- **The definitions of the format, the tree and the changes**, in `Boot.antt`, `Table.antt`, `Entries.antt`, `Read.antt`,
+  `Tree.antt`, `Write.antt` and `Edit.antt` of [`fatfs/specs`](fatfs/specs).
 - **The contracts.** A proof shows that the code does what they say, not that they say what you want.
 - **AnTT**, which checks the proofs. It is new.
 - **Rattle's front end**, which turns the source into the form that the proofs are about. It isn't proved correct, and
